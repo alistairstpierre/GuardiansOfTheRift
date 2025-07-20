@@ -1,0 +1,77 @@
+// DreamBot Script Development Build Configuration
+// This file configures the Gradle build system for DreamBot script development
+// It sets up dependencies, source sets, and build tasks for creating DreamBot scripts
+
+plugins {
+    id 'java'
+    id 'application'
+}
+
+group = 'com.dreambot.scripts'
+version = '1.0.0'
+sourceCompatibility = '1.8'
+targetCompatibility = '1.8'
+
+repositories {
+    mavenCentral()
+    flatDir {
+        dirs 'lib'
+    }
+}
+
+dependencies {
+    // DreamBot client library - must be copied from DreamBot installation
+    implementation files('lib/client.jar')
+    
+    // Additional dependencies can be added here
+    // implementation 'org.apache.commons:commons-lang3:3.12.0'
+}
+
+// Configure source sets
+sourceSets {
+    main {
+        java {
+            srcDirs = ['src/main/java']
+        }
+        resources {
+            srcDirs = ['src/main/resources']
+        }
+    }
+}
+
+// Configure JAR task
+jar {
+    manifest {
+        attributes(
+            'Main-Class': 'com.dreambot.scripts.TestScript',
+            'Implementation-Title': project.name,
+            'Implementation-Version': project.version
+        )
+    }
+    
+    // Exclude client.jar from the final JAR (DreamBot provides it)
+    exclude '**/client.jar'
+    
+    // Set output directory to scripts folder
+    destinationDirectory = file('scripts')
+}
+
+// Custom task to copy scripts to DreamBot Scripts folder
+task copyToDreamBotScripts(type: Copy) {
+    dependsOn jar
+    from 'scripts'
+    into "${System.getProperty('user.home')}/DreamBot/Scripts"
+    include '*.jar'
+}
+
+// Build task that includes copying to DreamBot
+task buildAndDeploy {
+    dependsOn copyToDreamBotScripts
+    description = 'Build the project and copy scripts to DreamBot Scripts folder'
+}
+
+// Clean task
+clean {
+    delete 'scripts'
+    delete 'build'
+} 

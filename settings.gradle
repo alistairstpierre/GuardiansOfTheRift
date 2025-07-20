@@ -1,0 +1,4 @@
+// DreamBot Script Development Project Settings
+// This file configures the Gradle project settings for DreamBot script development
+
+rootProject.name = 'DreamBotScripts' 
