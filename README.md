@@ -2,6 +2,20 @@
 
 This project contains a complete development environment for creating DreamBot scripts using Java.
 
+---
+
+## ⚠️ Important for New Contributors
+
+- **`lib/client.jar` is NOT tracked in git:**
+  - This file is proprietary to DreamBot and must be downloaded by each user from the official DreamBot client. It is listed in `.gitignore` to comply with DreamBot's terms of service and copyright.
+  - If you do not have `lib/client.jar`, the build will fail. See setup instructions below.
+- **Other JARs in `lib/` (e.g., `json-20240303.jar`) ARE tracked:**
+  - These are third-party libraries required for the project. Do not delete them unless updating dependencies for everyone.
+- **First-time setup:**
+  - Windows users can run `setup.ps1` to automate copying `client.jar` and downloading the Gradle wrapper.
+
+---
+
 ## Project Structure
 
 ```
@@ -39,6 +53,8 @@ DreamBotCursor/
 ### 1. Install DreamBot Client
 - Download and install DreamBot from the official website
 - Launch DreamBot at least once to generate the BotData folder
+- **Copy `client.jar` from `C:\Users\[YOUR_USER]\DreamBot\BotData\` to the `lib/` folder**
+  - You can do this manually, or run `setup.ps1` on Windows to automate it.
 
 ### 2. IDE Setup (IntelliJ IDEA Recommended)
 - Download IntelliJ IDEA Community Edition
@@ -46,13 +62,35 @@ DreamBotCursor/
 - The project is already configured with Gradle build system
 
 ### 3. Configure DreamBot Client Library
-- Copy `client.jar` from `C:\Users\[YOUR_USER]\DreamBot\BotData\` to the `lib/` folder
+- Ensure `client.jar` is present in the `lib/` folder (see above)
 - The build.gradle file is already configured to include this library
 
 ### 4. Build and Run
 - Use the provided Gradle tasks to build your scripts
 - Compiled scripts will be automatically placed in the `scripts/` folder
 - Copy scripts from `scripts/` to `C:\Users\[YOUR_USER]\DreamBot\Scripts\`
+
+## First-Time Setup Script (Windows)
+- Run `setup.ps1` to:
+  - Copy `client.jar` from your DreamBot installation to `lib/`
+  - Download the Gradle wrapper if missing
+  - Check DreamBot and scripts folders
+
+## .gitignore Rationale
+- `lib/client.jar` is ignored to comply with DreamBot's terms and to avoid redistributing proprietary files.
+- Other JARs in `lib/` are tracked so all contributors have the same dependencies.
+
+## Contributing
+
+We welcome contributions! Please follow these guidelines:
+
+- **Branching:** Create a feature branch for your changes.
+- **Pull Requests:** Open a pull request to `main` with a clear description of your changes.
+- **Code Style:** Follow the existing code style and structure. Use descriptive comments and class/method names.
+- **Dependencies:** If you add or update third-party JARs, commit them to `lib/` and update the README if needed.
+- **Testing:** Test your scripts before submitting a PR.
+
+---
 
 ## Development Workflow
 
