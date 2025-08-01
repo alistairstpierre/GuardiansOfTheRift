@@ -12,58 +12,34 @@
 
 package com.dreambot.scripts;
 
-import org.dreambot.api.methods.Calculations;
 import org.dreambot.api.methods.container.impl.Inventory;
-import org.dreambot.api.methods.interactive.Players;
 import org.dreambot.api.methods.world.Worlds;
 import org.dreambot.api.script.AbstractScript;
 import org.dreambot.api.script.Category;
 import org.dreambot.api.script.ScriptManifest;
 import org.dreambot.api.utilities.Logger;
 import org.dreambot.api.methods.magic.Magic;
-import org.dreambot.api.methods.magic.Spell;
 import org.dreambot.api.methods.magic.Normal;
 import org.dreambot.api.wrappers.items.Item;
 import org.dreambot.api.utilities.Sleep;
 import javax.swing.*;
 import java.awt.*;
-import java.util.Comparator;
 import java.util.List;
 import java.util.stream.Collectors;
-import java.awt.Window;
-import org.dreambot.api.input.Mouse;
 import java.util.Random;
 import org.dreambot.api.methods.skills.Skill;
 import org.dreambot.api.methods.skills.Skills;
 import java.util.HashMap;
 import java.util.Map;
-import org.dreambot.api.methods.tabs.Tab;
-import org.dreambot.api.methods.tabs.Tabs;
 import org.dreambot.api.methods.grandexchange.GrandExchange;
 import org.dreambot.api.methods.grandexchange.LivePrices;
 import org.dreambot.api.methods.grandexchange.Status;
 import org.dreambot.api.methods.grandexchange.GrandExchangeItem;
-import org.dreambot.api.methods.widget.Widgets;
-import org.dreambot.api.methods.widget.Widget;
-import org.dreambot.api.wrappers.widgets.WidgetChild;
 import java.io.*;
 import java.nio.file.*;
-import java.time.Instant;
-import java.time.LocalDateTime;
-import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.Set;
 import java.util.HashSet;
-import java.util.Iterator;
-import java.util.ArrayDeque;
-import java.util.Deque;
-// Note: HttpClient not available in Java 8, using placeholder for now
-// import java.net.http.HttpClient;
-// import java.net.http.HttpRequest;
-// import java.net.http.HttpResponse;
-// import java.net.URI;
-
-// Removed: JSON imports - no longer using external APIs
 
 /**
  * Automatically casts high alchemy on profitable items, manages supplies via the Grand Exchange, and integrates with an external API for item selection.
@@ -81,26 +57,40 @@ import java.util.Deque;
 public class GEDynamicAlcher extends AbstractScript {
 
     private volatile boolean started = false;
-    private int alchCount = 0;
     private final Random random = new Random();
     private int startMagicLevel = 0;
     private int startMagicXP = 0;
     private long startTime = 0;
-    private int profitPerAlch = 1200; // Placeholder, can be dynamic per item
     private Map<String, Integer> itemPurchasePrices = new HashMap<>(); // item name -> price
     private Map<String, Boolean> itemSkip = new HashMap<>(); // item name -> skip
     private Map<String, Integer> itemAlchCount = new HashMap<>(); // item name -> alched count
-    private Map<String, Integer> itemAlchValues = new HashMap<>(); // item name -> alch value (cached)
     
-    // Nature rune tracking for accurate cast counting
-    private int startNatureRunes = 0; // Track nature runes at script start
-    private int lastNatureRuneCount = 0; // Track nature runes from last check
+
     
     // G.E. Purchase tracking
     private Map<String, PurchaseHistory> itemPurchaseHistory = new HashMap<>(); // item name -> purchase history
     private static final String PURCHASE_HISTORY_DIR = "GEDynamicAlcher";
     private static final String PURCHASE_HISTORY_FILE = "purchase_history.txt";
     private static final long FOUR_HOURS_MS = 4 * 60 * 60 * 1000; // 4 hours in milliseconds
+    
+    /**
+     * Gets the DreamBot scripts directory path
+     */
+    private String getDreamBotScriptsDirectory() {
+        String userHome = System.getProperty("user.home");
+        String os = System.getProperty("os.name").toLowerCase();
+        
+        if (os.contains("win")) {
+            // Windows: C:\Users\[USER]\DreamBot\Scripts
+            return userHome + "\\DreamBot\\Scripts";
+        } else if (os.contains("mac")) {
+            // macOS: ~/DreamBot/Scripts
+            return userHome + "/DreamBot/Scripts";
+        } else {
+            // Linux: ~/DreamBot/Scripts
+            return userHome + "/DreamBot/Scripts";
+        }
+    }
     
     // Purchase tracking improvements
     private long lastPurchaseHistorySave = 0;
@@ -109,13 +99,14 @@ public class GEDynamicAlcher extends AbstractScript {
     private Map<String, Integer> inventoryBeforeCollection = new HashMap<>(); // Track inventory before collecting items
     private long lastPendingOfferCleanup = 0;
     private static final long PENDING_OFFER_CLEANUP_INTERVAL = 10 * 60 * 1000; // Cleanup every 10 minutes
+    private long lastFileCleanup = 0;
+    private static final long FILE_CLEANUP_INTERVAL = 30 * 1000; // Cleanup file every 30 seconds (for testing)
     
     // Removed: API Price tracking - using manual prices only
     private Map<String, Boolean> itemEligibleForPurchase = new HashMap<>(); // item name -> can buy (not at buy limit)
     
     // Nature rune cost tracking
     private int natureRuneHighPrice = 101; // Default high price for nature runes (will be updated from LivePrices)
-    private static final int NATURE_RUNE_ID = 561; // Item ID for nature runes
     private long lastNatureRuneRestockAttempt = 0; // Track last nature rune restock attempt
     private static final long NATURE_RUNE_RESTOCK_COOLDOWN = 5 * 1000; // 5 seconds cooldown between restock attempts
     
@@ -186,12 +177,11 @@ public class GEDynamicAlcher extends AbstractScript {
         CHECK_EXISTING_ORDERS, // Check and cancel existing G.E. orders
         ALCHING,         // Ready to start alching
         GE_BUYING,       // Buying items from Grand Exchange
-        NATURE_RUNE_RESTOCK // Restocking nature runes
+        NATURE_RUNE_RESTOCK, // Restocking nature runes
+        BUY_LIMIT_EXHAUSTED, // All items hit buy limits, placing final orders and stopping
+        JUST_ALCH        // Just alch remaining items and logout when done
     }
     private ScriptState currentState = ScriptState.SETUP;
-    private boolean inBuyingMode = false; // Track if we're actively in buying mode
-    private int ordersToPlace = 3; // Number of orders to place in buying state
-    private int failedPurchaseAttempts = 0; // Track failed purchase attempts to prevent infinite loops
     
     // Profit-based item selection system
     private int currentProfitTarget = 500; // Start with 500gp profit target
@@ -201,16 +191,11 @@ public class GEDynamicAlcher extends AbstractScript {
     private int currentItemIndex = 0; // Current item index in the list
     private int itemsTriedThisRound = 0; // Track how many items we've tried in current round
     private long lastOrderTime = 0; // Track when we last placed orders
-    private long lastAlchTime = 0; // Track when we last alched
     private long lastGECheckTime = 0; // Track when we last checked G.E. for items
-    private static final long ORDER_WAIT_TIME = 20 * 1000; // 20 seconds wait after orders (reduced from 60)
-    private static final long NO_ITEMS_WAIT_TIME = 10 * 1000; // 10 seconds wait when no items (reduced from 15)
-    private static final long GECheck_INTERVAL = 3 * 60 * 1000; // 3 minutes between G.E. checks
-    private static final int MIN_BUYING_ROUNDS = 3; // Minimum rounds before cancelling orders that have started buying
+    private static final long ORDER_WAIT_TIME = 30 * 1000; // 30 seconds wait after orders
+    private static final long GECheck_INTERVAL = 2 * 60 * 1000; // 2 minutes between G.E. checks (changed from 3 minutes)
     
-    // Add at the top with other fields:
-    private final Deque<String> lastOrderedItems = new ArrayDeque<>(); // Tracks last 3 ordered items
-    private Map<String, Integer> itemBuyingRounds = new HashMap<>(); // Track how many rounds each item has been buying
+
     
     /**
      * Represents a single purchase transaction
@@ -320,46 +305,19 @@ public class GEDynamicAlcher extends AbstractScript {
 
     private boolean justAlchMode = false; // True if Just Alch mode is active
 
-    // New inventory tracking system for accurate cast counting
-    private static class InventoryItem {
-        public final String name;
-        public int baselineQuantity; // The quantity we started with (after purchase)
-        public int currentQuantity; // Current quantity in inventory
-        public final int purchasePrice;
-        public final int alchValue;
-        
-        public InventoryItem(String name, int quantity, int purchasePrice, int alchValue) {
-            this.name = name;
-            this.baselineQuantity = quantity;
-            this.currentQuantity = quantity;
-            this.purchasePrice = purchasePrice;
-            this.alchValue = alchValue;
-        }
-        
-        /**
-         * Gets the number of items consumed since baseline
-         */
-        public int getConsumedCount() {
-            return baselineQuantity - currentQuantity;
-        }
-        
-        /**
-         * Updates the current quantity and returns how many were consumed
-         */
-        public int updateQuantity(int newQuantity) {
-            int consumed = currentQuantity - newQuantity;
-            if (consumed > 0) {
-                currentQuantity = newQuantity;
-                return consumed;
-            }
-            currentQuantity = newQuantity;
-            return 0;
-        }
-    }
+
     
-    private List<InventoryItem> inventoryTracking = new ArrayList<>();
-    private int totalCasts = 0; // Total casts based on inventory tracking
-    private long lastInventoryUpdate = 0; // Track when we last updated inventory
+    // Cached profit calculation to prevent excessive recalculations in paint method
+    private int cachedTotalProfit = 0;
+    private long lastProfitCalculation = 0;
+    private static final long PROFIT_CACHE_DURATION = 5000; // 5 seconds
+
+    // Simple slot 12 tracking for cast counting and profit calculation
+    private String currentSlot12Item = null; // Name of item currently in slot 12
+    private int currentSlot12Quantity = 0; // Quantity of item in slot 12
+    private int totalCasts = 0; // Total casts performed
+    private int totalProfit = 0; // Total profit earned
+    private long lastSlot12Check = 0; // Track when we last checked slot 12
 
     @Override
     public void onStart() {
@@ -368,30 +326,28 @@ public class GEDynamicAlcher extends AbstractScript {
         startMagicXP = Skills.getExperience(Skill.MAGIC);
         startTime = System.currentTimeMillis();
         
+        // Initialize timers to current time to prevent immediate checks
+        lastGECheckTime = System.currentTimeMillis();
+        lastPurchaseHistorySave = System.currentTimeMillis();
+        lastPendingOfferCleanup = System.currentTimeMillis();
+        lastFileCleanup = System.currentTimeMillis();
+        
         // Initialize nature rune tracking
-        startNatureRunes = Inventory.count("Nature rune");
-        lastNatureRuneCount = startNatureRunes;
+        int startNatureRunes = Inventory.count("Nature rune");
         Logger.info("Starting with " + startNatureRunes + " nature runes");
         
-        // Initialize inventory tracking system
-        initializeInventoryTracking();
+        // Initialize slot 12 tracking system
+        initializeSlot12Tracking();
         
         // Update nature rune price from DreamBot's LivePrices
         updateNatureRunePrice();
         
+        // Clean up old transactions from file on startup
+        Logger.info("Cleaning up old transactions from file on startup...");
+        cleanupOldTransactionsFromFile();
+        
         showCombinedWarningAndPriceDialog();
-        // Only run further setup if not in Just Alch mode
-        if (justAlchMode) {
-            Logger.info("Just Alch mode: skipping G.E. and price setup, going straight to alching.");
-            currentState = ScriptState.ALCHING;
-            started = true;
-            return;
-        }
-        // Full setup for G.E. Dynamic Alch mode
-        loadPurchaseHistory();
-        printProfitableItems();
-        updatePurchaseEligibility();
-        initializeProfitBasedSystem();
+        // Note: G.E. Dynamic Alch initialization will be called after user makes choice
     }
 
     private void showCombinedWarningAndPriceDialog() {
@@ -488,7 +444,6 @@ public class GEDynamicAlcher extends AbstractScript {
                     }
                 }
                 itemAlchCount.clear(); // Reset alch count for new session
-                alchCount = 0; // Reset total alch count for new session
                 started = true;
                 justAlchMode = true; // Enable Just Alch mode
                 currentState = ScriptState.ALCHING; // Go directly to alching
@@ -524,6 +479,12 @@ public class GEDynamicAlcher extends AbstractScript {
                 currentState = ScriptState.CHECK_EXISTING_ORDERS; // Go directly to checking orders
                 frame.dispose();
                 Logger.info("G.E Dynamic Alch mode started - entering profit-based system.");
+                
+                // Initialize G.E. Dynamic Alch system after user choice
+                loadPurchaseHistory();
+                printProfitableItems();
+                updatePurchaseEligibility();
+                initializeProfitBasedSystem();
             });
             
             buttonPanel.add(justAlchButton);
@@ -544,462 +505,416 @@ public class GEDynamicAlcher extends AbstractScript {
     @Override
     public int onLoop() {
         if (!started) {
-            return 500;
+            return 1000;
         }
-        // In Just Alch mode, only run alching logic
-        if (justAlchMode) {
-            return handleAlchingState();
-        }
-        // Check if we should save purchase history (every 5 minutes)
+
+        // Periodic tasks
         if (shouldSavePurchaseHistory()) {
-            Logger.info("Saving purchase history to file...");
+            // Logger.info("Saving purchase history to file...");
             savePurchaseHistory();
         }
-        // Clean up old pending offers (every 10 minutes)
+
         if (shouldCleanupPendingOffers()) {
-            Logger.info("Cleaning up old pending offers...");
+            // Logger.info("Cleaning up old pending offers...");
             cleanupOldPendingOffers();
         }
-        // Periodically refresh inventory tracking to catch any missed items (every 30 seconds)
-        if (System.currentTimeMillis() - lastInventoryUpdate > 30000) {
-            Logger.info("Periodic inventory tracking refresh...");
-            detectCastsRobust();
+
+        if (shouldCleanupFile()) {
+            Logger.info("Cleaning up old transactions from file...");
+            cleanupOldTransactionsFromFile();
+            lastFileCleanup = System.currentTimeMillis();
         }
-        // Handle different script states
+
+        // Always update slot 12 tracking to detect casts
+        updateSlot12Tracking();
+        
+        if (shouldCheckGEForItems()) {
+            // Logger.info("Periodic slot 12 tracking refresh...");
+            updateSlot12Tracking();
+        }
+
+        // State machine
         switch (currentState) {
             case SETUP:
-                // Still in setup, wait for user input
-                return 500;
+                return handleSetupState();
             case CHECK_EXISTING_ORDERS:
-                // Check and cancel existing G.E. orders
                 return handleCheckExistingOrdersState();
             case ALCHING:
-                // Check if we need to buy items or if we should stop
-                if (shouldStopScript()) {
-                    Logger.info("Stopping script - all items exhausted or minimum profit reached.");
-                    return stopScript();
-                }
-                if (shouldCheckGEForItems()) {
-                    currentState = ScriptState.CHECK_EXISTING_ORDERS;
-                    Logger.info("Transitioning to CHECK_EXISTING_ORDERS state - need to restock items");
-                    return 100;
-                }
-                // Normal alching logic
                 return handleAlchingState();
             case GE_BUYING:
-                // Handle G.E. buying
                 return handleGEBuyingState();
             case NATURE_RUNE_RESTOCK:
-                // Handle nature rune restocking
                 return handleNatureRuneRestockState();
+            case BUY_LIMIT_EXHAUSTED:
+                // Handle buy limit exhaustion
+                return handleBuyLimitExhaustedState();
+            case JUST_ALCH:
+                // Just alch remaining items and logout when done
+                return handleJustAlchState();
         }
         return 500;
     }
     
+    /**
+     * Handles the alching state
+     */
     private int handleAlchingState() {
-        // Removed: Anti-ban AFK logic
+        // Close Grand Exchange if it's open (we need to alch, not buy)
+        if (GrandExchange.isOpen()) {
+            GrandExchange.close();
+            Sleep.sleep(500, 1000);
+            return 1000;
+        }
+
+        // Check if we need to buy items or if we should stop
+        if (shouldStopScript()) {
+            Logger.info("Stopping script - all items exhausted or minimum profit reached.");
+            return stopScript();
+        }
+        
+        // Check if we should check G.E. for items (after 2 minutes of alching)
+        if (shouldCheckGEForItems()) {
+            currentState = ScriptState.CHECK_EXISTING_ORDERS;
+            Logger.info("Transitioning to CHECK_EXISTING_ORDERS state - need to restock items");
+            return 100;
+        }
+
         // Check if we have any alchable items
-        List<Item> alchableItems = Inventory.all(item -> 
-            item != null && 
-            !item.getName().equalsIgnoreCase("Coins") && 
-            !item.getName().equalsIgnoreCase("Nature rune")
-        );
+        List<Item> alchableItems = getAlchableItems();
+
         if (alchableItems.isEmpty()) {
             if (justAlchMode) {
                 Logger.info("No alchable items found in inventory. Just Alch mode: idling.");
-                return 5000; // Idle, do nothing
+                return 2000;
             } else {
                 Logger.info("No alchable items found in inventory. Checking existing G.E. orders.");
                 currentState = ScriptState.CHECK_EXISTING_ORDERS;
-                return 1000;
+                return 100;
             }
         }
-        // Alch all items except coins/nature runes
+
+        // Perform alching
         if (alchInventory()) {
-            // TODO: Add logic for next state (e.g., GE restock)
+            return 1200 + random.nextInt(400);
         }
-        // Anti-ban: Less frequent mouse movement (30% chance instead of 70%)
-        if (random.nextDouble() < 0.3) {
-            moveMouseSlightly();
-        }
-        // Optimized: Faster alching loop (1200–1600ms)
-        return 1200 + random.nextInt(400);
-    }
-    
-    private int handleCheckExistingOrdersState() {
-        // Open Grand Exchange if not already open
-        if (!GrandExchange.isOpen()) {
-            if (!GrandExchange.open()) {
-                return 2000;
-            }
-            Sleep.sleep(1000, 2000);
-        }
-        
-        // Collect any completed items first
-        if (collectCompletedItems()) {
-            return 1000;
-        }
-        
-        // Cancel all existing purchase orders
-        if (cancelAllPurchaseOrders()) {
-            return 1000;
-        }
-        
-        // All orders cancelled, transition to buying state
-        Logger.info("All existing orders cancelled. Transitioning to buying state to place " + ordersToPlace + " new orders.");
-        currentState = ScriptState.GE_BUYING;
-        inBuyingMode = true;
+
         return 1000;
     }
     
+    /**
+     * Handles checking and canceling existing G.E. orders
+     */
+    private int handleCheckExistingOrdersState() {
+        // Open Grand Exchange if not already open
+        if (!GrandExchange.isOpen()) {
+            GrandExchange.open();
+            Sleep.sleep(1000, 2000);
+            return 1000;
+        }
+
+        // Check if there are any orders to cancel
+        GrandExchangeItem[] items = GrandExchange.getItems();
+        boolean hasOrders = false;
+        
+        for (GrandExchangeItem item : items) {
+            if (item != null && item.getName() != null && !item.getName().isEmpty() && !item.getName().equals("null")) {
+                hasOrders = true;
+                break;
+            }
+        }
+
+        // If no orders exist, transition directly to buying state
+        if (!hasOrders) {
+            Logger.info("No existing orders found. Transitioning to buying state to place new orders.");
+            currentState = ScriptState.GE_BUYING;
+            return 1000;
+        }
+
+        // Cancel all existing purchase orders
+        if (cancelAllPurchaseOrders()) {
+            Logger.info("All existing orders cancelled. Transitioning to buying state to place new orders.");
+            currentState = ScriptState.GE_BUYING;
+            return 1000;
+        }
+
+        return 1000;
+    }
+    
+    /**
+     * Handles nature rune restocking
+     */
     private int handleNatureRuneRestockState() {
         Logger.info("Handling nature rune restock state...");
-        
-        // Check if we have any completed nature rune orders to collect
-        if (GrandExchange.isOpen() && GrandExchange.isReadyToCollect()) {
+
+        // First, try to collect any completed nature rune orders
+        if (collectCompletedItems()) {
             Logger.info("Collecting completed nature rune orders...");
-            GrandExchange.collect();
             Sleep.sleep(500, 1000);
-            return 1000; // Check again immediately after collection
         }
-        
-        // Check if we still need nature runes
+
+        // Check if we now have enough nature runes
         int currentNatureRunes = Inventory.count("Nature rune");
-        if (currentNatureRunes > 0) {
+        if (currentNatureRunes >= 100) {
             Logger.info("Nature runes available (" + currentNatureRunes + "), returning to alching state");
-            if (GrandExchange.isOpen()) {
-                GrandExchange.close();
-            }
             currentState = ScriptState.ALCHING;
             return 1000;
         }
-        
-        // Check cooldown
+
+        // Check cooldown for restock attempts
         long timeSinceLastRestockAttempt = System.currentTimeMillis() - lastNatureRuneRestockAttempt;
         if (timeSinceLastRestockAttempt < NATURE_RUNE_RESTOCK_COOLDOWN) {
             Logger.info("Nature rune restock cooldown active (" + ((NATURE_RUNE_RESTOCK_COOLDOWN - timeSinceLastRestockAttempt)/1000) + "s remaining)");
-            return 5000; // Wait 5 seconds before checking again
+            return 2000;
         }
-        
+
         // Open Grand Exchange if not already open
         if (!GrandExchange.isOpen()) {
-            if (!GrandExchange.open()) {
-                Logger.warn("Failed to open Grand Exchange for nature rune restock");
-                return 2000;
-            }
+            GrandExchange.open();
             Sleep.sleep(1000, 2000);
+            return 1000;
         }
-        
+
         // Attempt to restock nature runes
-        Logger.info("Attempting to restock nature runes...");
-        lastNatureRuneRestockAttempt = System.currentTimeMillis();
-        
         if (restockNatureRunes()) {
+            Logger.info("Attempting to restock nature runes...");
+            lastNatureRuneRestockAttempt = System.currentTimeMillis();
             Logger.info("Successfully placed nature rune order, waiting for collection...");
-            // Don't close G.E. immediately - wait for nature runes to be collected
-            // The next iteration will check if nature runes are available and close G.E. then
-            return 2000; // Check again in 2 seconds
-        } else {
-            Logger.warn("Failed to restock nature runes, will retry after cooldown");
-            // Don't close G.E. immediately - let it stay open for a bit to collect any items
-            // The next iteration will handle the cooldown and G.E. management
-            return 5000; // Wait 5 seconds before next attempt
+            return 2000;
         }
+
+        return 2000;
     }
     
+    /**
+     * Handles G.E. buying state
+     */
     private int handleGEBuyingState() {
         // Open Grand Exchange if not already open
         if (!GrandExchange.isOpen()) {
-            if (!GrandExchange.open()) {
+            GrandExchange.open();
+            Sleep.sleep(1000, 2000);
+            return 1000;
+        }
+
+        // Sync pending offers with actual G.E. state to prevent tracking mismatches
+        syncPendingOffersWithGE();
+
+        // First, try to collect any completed items
+        if (collectCompletedItems()) {
+            Logger.info("Collected completed items from G.E.");
+            Sleep.sleep(500, 1000);
+        }
+
+        // Always ensure we have 3 orders unless we've exhausted our items list
+        if (getActualActiveOffers() < 3) {
+            if (placeOrdersToReachThree()) {
+                // Check if we have any alchable items in inventory after placing orders
+                List<Item> itemsAfterOrders = getAlchableItems();
+
+                // If we have items in inventory, go to alching immediately
+                if (!itemsAfterOrders.isEmpty()) {
+                    Logger.info("Have " + itemsAfterOrders.size() + " alchable items after placing orders, transitioning to alching state.");
+                    currentState = ScriptState.ALCHING;
+                    return 1000;
+                }
+                
                 return 2000;
             }
-            Sleep.sleep(1000, 2000);
+            
+            return 2000;
         }
-        
-        // Collect any completed items first
-        if (collectCompletedItems()) {
+
+        // We have 3 active offers, wait for them to complete (30 seconds)
+        long timeSinceLastOrder = System.currentTimeMillis() - lastOrderTime;
+        if (timeSinceLastOrder > ORDER_WAIT_TIME) {
+            Logger.info("No items to alch after " + (ORDER_WAIT_TIME/1000) + " seconds, cancelling orders and trying next items.");
+            cancelAllPurchaseOrders();
+            lastOrderTime = System.currentTimeMillis();
+            // Reset to place new orders immediately
             return 1000;
         }
         
-        // Count current active offers
-        GrandExchangeItem[] items = GrandExchange.getItems();
-        int activeOffers = 0;
-        Set<String> itemsInSlots = new HashSet<>();
-        
-        for (int slot = 0; slot < items.length; slot++) {
-            GrandExchangeItem item = items[slot];
-            if (item != null && item.getName() != null && !item.getName().isEmpty() && !item.getName().equals("null")) {
-                activeOffers++;
-                itemsInSlots.add(item.getName());
-            }
-        }
-        
-        // If we have 3 active offers, wait and then check for items to alch
-        if (activeOffers >= 3) {
-            long timeSinceLastOrder = System.currentTimeMillis() - lastOrderTime;
-            
-            // Check if we have items to alch
-            List<Item> alchableItems = Inventory.all(item -> 
-                item != null && 
-                !item.getName().equalsIgnoreCase("Coins") && 
-                !item.getName().equalsIgnoreCase("Nature rune")
-            );
-            
-            if (!alchableItems.isEmpty()) {
-                // We have items to alch, return to alching state
-                Logger.info("Have " + alchableItems.size() + " alchable items, returning to alching state.");
-                GrandExchange.close();
-                currentState = ScriptState.ALCHING;
-                inBuyingMode = false;
-                lastGECheckTime = System.currentTimeMillis();
-                return 1000;
-            } else if (timeSinceLastOrder >= ORDER_WAIT_TIME) {
-                // No items and we've waited long enough, cancel orders and try next items
-                Logger.info("No items to alch after " + (ORDER_WAIT_TIME/1000) + " seconds, cancelling orders and trying next items.");
-                cancelAllPurchaseOrders();
-                currentState = ScriptState.CHECK_EXISTING_ORDERS;
-                return 1000;
-            } else {
-                // Still waiting for items to buy
-                Logger.info("Waiting for items to buy... (" + ((ORDER_WAIT_TIME - timeSinceLastOrder)/1000) + "s remaining)");
-                return 5000;
-            }
-        }
-        
-        // We have fewer than 3 active offers, place more orders
-        int ordersNeeded = 3 - activeOffers;
-        Logger.info("Have " + activeOffers + " active offers, need " + ordersNeeded + " more to reach 3");
-        
-        // Place the needed number of orders
-        List<String> thisRoundOrdered = new ArrayList<>();
-        for (int i = 0; i < ordersNeeded; i++) {
-            String nextItem = getNextItemToTry();
-            if (nextItem != null) {
-                Logger.info("Attempting to place order for " + nextItem + " (attempt " + (i + 1) + "/" + ordersNeeded + ", items tried: " + itemsTriedThisRound + ")");
-                if (placeBuyOfferWithProfitTarget(nextItem)) {
-                    itemsInSlots.add(nextItem);
-                    thisRoundOrdered.add(nextItem);
-                    activeOffers++;
-                    itemsTriedThisRound++; // Only increment when order is successfully placed
-                    Sleep.sleep(1000, 2000); // Wait between offers
-                } else {
-                    Logger.warn("Failed to place buy offer for " + nextItem + " - will try next item");
-                }
-            } else {
-                // No more items to try at current profit target
-                Logger.info("No more items to try at " + currentProfitTarget + "gp profit target");
-                if (currentProfitTarget > minProfitTarget) {
-                    reduceProfitTarget();
-                    // Try again with new profit target
-                    String newItem = getNextItemToTry();
-                    if (newItem != null) {
-                        Logger.info("Trying " + newItem + " with reduced profit target " + currentProfitTarget + "gp");
-                        if (placeBuyOfferWithProfitTarget(newItem)) {
-                            itemsInSlots.add(newItem);
-                            thisRoundOrdered.add(newItem);
-                            activeOffers++;
-                            itemsTriedThisRound++; // Only increment when order is successfully placed
-                        }
-                    } else {
-                        Logger.warn("No items available even with reduced profit target");
-                    }
-                } else {
-                    Logger.warn("Reached minimum profit target with no items available");
-                    break;
-                }
-            }
-        }
-        
-        // Update lastOrderedItems with this round's orders
-        for (String item : thisRoundOrdered) {
-            lastOrderedItems.addLast(item);
-            if (lastOrderedItems.size() > 3) lastOrderedItems.removeFirst();
-        }
-        
-        // If we successfully placed any offers, record the time
-        if (!thisRoundOrdered.isEmpty()) {
-            lastOrderTime = System.currentTimeMillis();
-            Logger.info("Placed " + thisRoundOrdered.size() + " orders, waiting for items to buy...");
-        }
-        
-        return 2000; // Wait a bit after placing offers
+        Logger.info("Waiting for items to buy... (" + ((ORDER_WAIT_TIME - timeSinceLastOrder)/1000) + "s remaining)");
+        return 2000;
     }
     
     /**
-     * Collects completed items from G.E. slots and updates purchase history
+     * Collects completed items from the Grand Exchange
      */
     private boolean collectCompletedItems() {
-        // Check if any slot is ready to collect
-        if (GrandExchange.isReadyToCollect()) {
-            // Record inventory before collection
-            recordInventoryBeforeCollection();
-            
-            if (GrandExchange.collect()) {
-                Sleep.sleep(500, 1000);
-                
-                // Check for completed offers and update purchase history based on inventory changes
-                checkForCompletedOffers();
-                
-                // Update inventory tracking when new items are received
-                updateInventoryTracking();
-                
-                return true; // Successfully collected
-            }
+        if (!GrandExchange.isOpen()) {
+            return false;
         }
-        return false; // No items to collect
+
+        // Record inventory before collection
+        recordInventoryBeforeCollection();
+
+        // Collect all completed offers - keep clicking until button disappears
+        boolean collectedAny = false;
+        int maxAttempts = 10; // Prevent infinite loop
+        int attempts = 0;
+        
+        while (GrandExchange.isReadyToCollect() && attempts < maxAttempts) {
+            Logger.info("Collecting completed items (attempt " + (attempts + 1) + "/" + maxAttempts + ")");
+            GrandExchange.collect();
+            Sleep.sleep(1000, 1500); // Wait for collection to complete
+            collectedAny = true;
+            attempts++;
+        }
+        
+        if (attempts >= maxAttempts) {
+            Logger.warn("Reached maximum collection attempts (" + maxAttempts + "), stopping collection");
+        }
+        
+        if (collectedAny) {
+            // Check for completed offers based on inventory changes
+            checkForCompletedOffers();
+            return true;
+        }
+
+        return false;
     }
     
     /**
-     * Records current inventory quantities before collecting items
+     * Records inventory state before collecting items
      */
     private void recordInventoryBeforeCollection() {
         inventoryBeforeCollection.clear();
-        
-        // Record quantities of all tracked items in inventory
-        for (String itemName : getAllItemNames()) {
-            int quantity = Inventory.count(itemName);
-            if (quantity > 0) {
+        for (Item item : Inventory.all()) {
+            if (item != null && item.getName() != null) {
+                String itemName = item.getName();
+                int quantity = item.getAmount();
                 inventoryBeforeCollection.put(itemName, quantity);
-                Logger.info("Pre-collection inventory: " + itemName + " = " + quantity);
+                // Logger.info("Pre-collection inventory: " + itemName + " = " + quantity);
             }
         }
     }
     
     /**
-     * Checks for completed offers and updates purchase history based on inventory changes
+     * Checks for completed offers based on inventory changes
      */
     private void checkForCompletedOffers() {
-        Logger.info("Checking for completed offers based on inventory changes");
-        // Log inventory before and after
-        Logger.info("Inventory before collection: " + inventoryBeforeCollection);
+        // Logger.info("Checking for completed offers based on inventory changes");
+        
         Map<String, Integer> inventoryAfterCollection = new HashMap<>();
-        for (String itemName : getAllItemNames()) {
-            int currentQuantity = Inventory.count(itemName);
-            inventoryAfterCollection.put(itemName, currentQuantity);
-        }
-        Logger.info("Inventory after collection: " + inventoryAfterCollection);
-        Logger.info("Pending offers at collection: " + pendingOffers);
-        
-        // Track all completed offers to handle multiple simultaneous completions
-        List<String> completedOfferKeys = new ArrayList<>();
-        
-        // Check each tracked item for inventory changes
-        for (String itemName : getAllItemNames()) {
-            int currentQuantity = inventoryAfterCollection.getOrDefault(itemName, 0);
-            int previousQuantity = inventoryBeforeCollection.getOrDefault(itemName, 0);
-            if (currentQuantity > previousQuantity) {
-                int quantityReceived = currentQuantity - previousQuantity;
-                Logger.info("Detected inventory change: " + itemName + " +" + quantityReceived + " (was " + previousQuantity + ", now " + currentQuantity + ")");
-                
-                // Find all matching pending offers for this item (in case multiple orders completed)
-                List<Map.Entry<String, PendingOffer>> matchingOffers = new ArrayList<>();
-                for (Map.Entry<String, PendingOffer> entry : pendingOffers.entrySet()) {
-                    PendingOffer offer = entry.getValue();
-                    if (offer.itemName.equals(itemName)) {
-                        matchingOffers.add(entry);
-                    }
-                }
-                
-                if (!matchingOffers.isEmpty()) {
-                    // Sort by timestamp to process oldest first
-                    matchingOffers.sort((a, b) -> Long.compare(a.getValue().timestamp, b.getValue().timestamp));
-                    
-                    int remainingToProcess = quantityReceived;
-                    for (Map.Entry<String, PendingOffer> entry : matchingOffers) {
-                        if (remainingToProcess <= 0) break;
-                        
-                        String completedOfferKey = entry.getKey();
-                        PendingOffer matchingOffer = entry.getValue();
-                        
-                        // Calculate how much of this offer was completed
-                        int offerQuantity = Math.min(remainingToProcess, matchingOffer.quantity);
-                        
-                        // Record the purchase
-                        recordPurchase(itemName, offerQuantity, matchingOffer.pricePerItem);
-                        
-                        // Update baseline for accurate cast tracking
-                        updateBaselineAfterPurchase(itemName, offerQuantity);
-                        
-                        // Update remaining quantity to process
-                        remainingToProcess -= offerQuantity;
-                        
-                        // Check if this was a partial completion
-                        if (offerQuantity < matchingOffer.quantity) {
-                            // Partial completion - update the pending offer with remaining quantity
-                            int remainingQuantity = matchingOffer.quantity - offerQuantity;
-                            matchingOffer.quantity = remainingQuantity;
-                            Logger.info("Partial completion: " + offerQuantity + "x " + itemName + " received, " + remainingQuantity + " still pending");
-                        } else {
-                            // Full completion - mark for removal
-                            completedOfferKeys.add(completedOfferKey);
-                            Logger.info("Full completion: " + offerQuantity + "x " + itemName + " received (offered: " + matchingOffer.quantity + ")");
-                        }
-                        Logger.info("Recorded completed purchase: " + offerQuantity + "x " + itemName + " at " + matchingOffer.pricePerItem + " gp each");
-                    }
-                    
-                    // Remove completed offers
-                    for (String key : completedOfferKeys) {
-                        pendingOffers.remove(key);
-                    }
-                } else {
-                    // No matching pending offer found, but we received items
-                    Logger.warn("Received " + quantityReceived + "x " + itemName + " but no matching pending offer found");
-                }
-            } else {
-                Logger.info("No inventory change for: " + itemName + " (before: " + previousQuantity + ", after: " + currentQuantity + ")");
+        for (Item item : Inventory.all()) {
+            if (item != null && item.getName() != null) {
+                String itemName = item.getName();
+                int quantity = item.getAmount();
+                inventoryAfterCollection.put(itemName, quantity);
             }
         }
-        // Clear the inventory tracking
-        inventoryBeforeCollection.clear();
+
+        // Logger.info("Inventory before collection: " + inventoryBeforeCollection);
+        // Logger.info("Inventory after collection: " + inventoryAfterCollection);
+        // Logger.info("Pending offers at collection: " + pendingOffers);
+
+        // Check for inventory changes that match pending offers
+        for (Map.Entry<String, Integer> entry : inventoryAfterCollection.entrySet()) {
+            String itemName = entry.getKey();
+            int currentQuantity = entry.getValue();
+            int previousQuantity = inventoryBeforeCollection.getOrDefault(itemName, 0);
+            int quantityReceived = currentQuantity - previousQuantity;
+
+            if (quantityReceived > 0) {
+                Logger.info("Detected inventory change: " + itemName + " +" + quantityReceived + " (was " + previousQuantity + ", now " + currentQuantity + ")");
+
+                // Skip coins and nature runes - don't record them as purchases
+                if (itemName.equalsIgnoreCase("Coins") || itemName.equalsIgnoreCase("Nature rune")) {
+                    Logger.info("Skipping " + itemName + " - not recording as purchase");
+                    continue;
+                }
+
+                // Find matching pending offer using the item name as the key
+                PendingOffer matchingOffer = pendingOffers.get(itemName);
+
+                if (matchingOffer != null) {
+                    int offerQuantity = matchingOffer.quantity;
+                    int remainingQuantity = offerQuantity - quantityReceived;
+
+                    if (remainingQuantity > 0) {
+                        // Partial completion
+                        Logger.info("Partial completion: " + offerQuantity + "x " + itemName + " received, " + remainingQuantity + " still pending");
+                        matchingOffer.quantity = remainingQuantity;
+                    } else {
+                        // Full completion - get actual price from G.E.
+                        int actualPrice = getActualPriceFromGE(itemName);
+                        if (actualPrice > 0) {
+                            Logger.info("Full completion: " + offerQuantity + "x " + itemName + " received at actual price: " + actualPrice + " gp each");
+                            recordPurchase(itemName, offerQuantity, actualPrice);
+                        } else {
+                            // Fallback to target price if we can't get actual price
+                            Logger.info("Full completion: " + offerQuantity + "x " + itemName + " received (using target price: " + matchingOffer.pricePerItem + " gp each)");
+                            recordPurchase(itemName, offerQuantity, matchingOffer.pricePerItem);
+                        }
+                        
+                        // Remove from pending offers
+                        pendingOffers.remove(itemName);
+                    }
+                } else {
+                    Logger.info("No pending offer found for: " + itemName + " (before: " + previousQuantity + ", after: " + currentQuantity + ")");
+                    
+                    // Fallback: Record purchase even if no pending offer found
+                    // This can happen if pending offers were cleared but items were still purchased
+                    if (quantityReceived > 0) {
+                        Logger.info("Fallback: Recording purchase of " + quantityReceived + "x " + itemName + " (no pending offer found)");
+                        // Use the target buy price as an estimate since we don't know the actual price
+                        ItemData itemData = getItemData(itemName);
+                        if (itemData != null) {
+                            int estimatedPrice = itemData.highAlchValue - currentProfitTarget - natureRuneHighPrice;
+                            recordPurchase(itemName, quantityReceived, estimatedPrice);
+                        } else {
+                            recordPurchase(itemName, quantityReceived, 0);
+                        }
+                    }
+                }
+            }
+        }
     }
     
     /**
      * Cancels all existing purchase orders
      */
     private boolean cancelAllPurchaseOrders() {
-        GrandExchangeItem[] items = GrandExchange.getItems();
+        if (!GrandExchange.isOpen()) {
+            return false;
+        }
+
         boolean cancelledAny = false;
-        
-        for (int slot = 0; slot < items.length; slot++) {
+        GrandExchangeItem[] items = GrandExchange.getItems();
+        int maxSlots = Worlds.getCurrent().isMembers() ? 8 : 3;
+        boolean hasAnyOrders = false;
+
+        for (int slot = 0; slot < maxSlots; slot++) {
             GrandExchangeItem item = items[slot];
             if (item != null && item.getName() != null && !item.getName().isEmpty() && !item.getName().equals("null")) {
+                hasAnyOrders = true;
                 String itemName = item.getName();
-                int buyingRounds = itemBuyingRounds.getOrDefault(itemName, 0);
+                Status status = item.getStatus();
                 
-                // Check if this item has started buying by looking at the status
-                boolean hasStartedBuying = item.getStatus() != Status.EMPTY;
+                Logger.info("Cancelling offer for " + itemName + " in slot " + slot + " (status: " + status + ")");
                 
-                Logger.info("Checking slot " + slot + ": " + itemName + " (status: " + item.getStatus() + ", rounds: " + buyingRounds + "/" + MIN_BUYING_ROUNDS + ", hasStartedBuying: " + hasStartedBuying + ")");
-                
-                if (hasStartedBuying && buyingRounds < MIN_BUYING_ROUNDS) {
-                    // Item has started buying but hasn't been given enough rounds yet
-                    Logger.info("Keeping " + itemName + " in slot " + slot + " (status: " + item.getStatus() + ", rounds: " + buyingRounds + "/" + MIN_BUYING_ROUNDS + ")");
-                    // Increment the buying rounds counter
-                    itemBuyingRounds.put(itemName, buyingRounds + 1);
-                } else {
-                    // Cancel the order - either it hasn't started buying or has had enough rounds
-                    Logger.info("Cancelling offer for " + itemName + " in slot " + slot + " (status: " + item.getStatus() + ", rounds: " + buyingRounds + "/" + MIN_BUYING_ROUNDS + ")");
-                    if (GrandExchange.cancelOffer(slot)) {
-                        Sleep.sleep(500, 1000);
-                        cancelledAny = true;
-                        // Reset buying rounds for this item
-                        itemBuyingRounds.remove(itemName);
-                    }
+                if (GrandExchange.cancelOffer(slot)) {
+                    cancelledAny = true;
+                    // Remove from pending offers when cancelled
+                    pendingOffers.remove(itemName);
+                    Sleep.sleep(500, 1000);
                 }
             }
         }
-        
+
+        if (!hasAnyOrders) {
+            Logger.info("No orders found to cancel.");
+            return false;
+        }
+
         if (cancelledAny) {
             Logger.info("Cancelled some purchase orders. Collecting any completed items.");
-            // Collect any items that were completed before cancellation
-            if (GrandExchange.isReadyToCollect()) {
-                GrandExchange.collect();
-                Sleep.sleep(500, 1000);
-            }
+            collectCompletedItems();
         } else {
-            Logger.info("No orders cancelled (all items still buying or have had enough rounds).");
+            Logger.info("No orders cancelled.");
         }
-        
+
         return cancelledAny;
     }
     
@@ -1007,64 +922,92 @@ public class GEDynamicAlcher extends AbstractScript {
     
     // Removed: findBestItemForSlot method - using profit-based system instead
     
-    /**
-     * Gets the total number of items in inventory (excluding coins and nature runes)
-     */
-    private int getTotalInventoryItems() {
-        return Inventory.count(item -> item != null && 
-            !item.getName().equalsIgnoreCase("Coins") && 
-            !item.getName().equalsIgnoreCase("Nature rune"));
-    }
+
     
     /**
-     * Places a buy offer for an item based on profit target
+     * Places a buy offer with profit target calculation
      */
     private boolean placeBuyOfferWithProfitTarget(String itemName) {
         ItemData itemData = getItemData(itemName);
-        if (itemData != null) {
-            int buyLimit = itemData.buyLimit;
-            int remaining = getRemainingBuyLimit(itemName, buyLimit);
-            
-            Logger.info("Buy limit check for " + itemName + ": buy limit=" + buyLimit + ", remaining=" + remaining);
-            
-            if (remaining > 0) {
-                // Calculate the price we need to pay to get our target profit
-                int targetBuyPrice = itemData.highAlchValue - currentProfitTarget - natureRuneHighPrice;
-                
-                if (targetBuyPrice <= 0) {
-                    Logger.warn("Cannot achieve " + currentProfitTarget + "gp profit for " + itemName + " (target price would be " + targetBuyPrice + "gp)");
-                    return false;
-                }
-                
-                // Buy the remaining quantity (already accounts for previous purchases from text file)
-                int quantityToBuy = remaining;
-                
-                Logger.info("Placing offer for " + itemName + ": " + quantityToBuy + " @ " + targetBuyPrice + "gp each (alch value: " + itemData.highAlchValue + ", target profit: " + currentProfitTarget + "gp, nature cost: " + natureRuneHighPrice + "gp)");
-                
-                // Use the direct buyItem method
-                if (GrandExchange.buyItem(itemName, quantityToBuy, targetBuyPrice)) {
-                    // Track this as a pending offer
-                    String offerKey = itemName + "_" + System.currentTimeMillis();
-                    pendingOffers.put(offerKey, new PendingOffer(itemName, quantityToBuy, targetBuyPrice, -1));
-                    Logger.info("Successfully placed buy offer for " + itemName + " (pending completion)");
-                    
-                    // Add this item to the end of the items to try list for future attempts
-                    if (!itemsToTry.contains(itemName)) {
-                        itemsToTry.add(itemName);
-                        Logger.info("Added " + itemName + " to items to try list for future attempts");
-                    }
-                    
-                    return true;
-                } else {
-                    Logger.warn("Failed to place buy offer for " + itemName);
-                }
+        if (itemData == null) {
+            Logger.info("DEBUG: No item data found for " + itemName);
+            return false;
+        }
+
+        // Check buy limit
+        int buyLimit = itemData.buyLimit;
+        int remaining = getRemainingBuyLimit(itemName, buyLimit);
+        
+        Logger.info("DEBUG: Buy limit check for " + itemName + ": buy limit=" + buyLimit + ", remaining=" + remaining);
+        
+        if (remaining <= 0) {
+            Logger.info("DEBUG: Cannot buy " + itemName + " - buy limit reached");
+            return false;
+        }
+
+        // Calculate target buy price based on profit target
+        int targetBuyPrice = itemData.highAlchValue - currentProfitTarget - natureRuneHighPrice;
+        
+        if (targetBuyPrice <= 0) {
+            Logger.info("DEBUG: Target buy price too low for " + itemName + ": " + targetBuyPrice);
+            return false;
+        }
+
+        // Find available slot
+        int availableSlot = -1;
+        GrandExchangeItem[] items = GrandExchange.getItems();
+        int maxSlots = Worlds.getCurrent().isMembers() ? 8 : 3;
+        
+        Logger.info("DEBUG: Checking " + maxSlots + " G.E. slots for " + itemName);
+        for (int slot = 0; slot < maxSlots; slot++) {
+            GrandExchangeItem item = items[slot];
+            if (item == null) {
+                Logger.info("DEBUG: Slot " + slot + " is null (available)");
+                availableSlot = slot;
+                break;
+            } else if (item.getName() == null) {
+                Logger.info("DEBUG: Slot " + slot + " has null name (available)");
+                availableSlot = slot;
+                break;
+            } else if (item.getName().isEmpty() || item.getName().equals("null")) {
+                Logger.info("DEBUG: Slot " + slot + " has empty/null name (available)");
+                availableSlot = slot;
+                break;
             } else {
-                Logger.info("Cannot buy " + itemName + " - buy limit reached");
+                Logger.info("DEBUG: Slot " + slot + " has item: " + item.getName() + " (not available)");
             }
-        } else {
-            Logger.warn("Item data not found for " + itemName);
         }
         
+        if (availableSlot == -1) {
+            Logger.info("DEBUG: No available slot for " + itemName + " (all " + maxSlots + " slots occupied)");
+            return false;
+        } else {
+            Logger.info("DEBUG: Found available slot " + availableSlot + " for " + itemName);
+        }
+
+        // Calculate quantity to buy (respect buy limit)
+        int quantityToBuy = remaining; // Use full remaining buy limit instead of capping at 100
+        
+        Logger.info("DEBUG: Placing offer for " + itemName + ": " + quantityToBuy + " @ " + targetBuyPrice + "gp each (alch value: " + itemData.highAlchValue + ", target profit: " + currentProfitTarget + "gp, nature cost: " + natureRuneHighPrice + "gp)");
+        
+        // Place the order using the slot
+        if (GrandExchange.buyItem(itemName, quantityToBuy, targetBuyPrice)) {
+            Logger.info("DEBUG: Successfully placed buy offer for " + itemName + " (pending completion)");
+            
+            // Add to pending offers
+            PendingOffer offer = new PendingOffer(itemName, quantityToBuy, targetBuyPrice, availableSlot);
+            pendingOffers.put(itemName, offer);
+            
+            // Add to items to try list for future attempts
+            if (!itemsToTry.contains(itemName)) {
+                itemsToTry.add(itemName);
+                Logger.info("DEBUG: Added " + itemName + " to items to try list for future attempts");
+            }
+            
+            return true;
+        }
+        
+        Logger.info("DEBUG: Failed to place buy offer for " + itemName);
         return false;
     }
     
@@ -1073,6 +1016,59 @@ public class GEDynamicAlcher extends AbstractScript {
      */
     private boolean placeBuyOffer(int slot, String itemName) {
         return placeBuyOfferWithProfitTarget(itemName);
+    }
+    
+    /**
+     * Places a final buy offer (ignores 4-hour purchase history)
+     */
+    private boolean placeFinalBuyOffer(String itemName, int buyLimit, int targetPrice) {
+        // Find available slot
+        int availableSlot = -1;
+        GrandExchangeItem[] items = GrandExchange.getItems();
+        int maxSlots = Worlds.getCurrent().isMembers() ? 8 : 3;
+        
+        Logger.info("DEBUG: Checking " + maxSlots + " G.E. slots for final order: " + itemName);
+        for (int slot = 0; slot < maxSlots; slot++) {
+            GrandExchangeItem item = items[slot];
+            if (item == null) {
+                Logger.info("DEBUG: Slot " + slot + " is null (available)");
+                availableSlot = slot;
+                break;
+            } else if (item.getName() == null) {
+                Logger.info("DEBUG: Slot " + slot + " has null name (available)");
+                availableSlot = slot;
+                break;
+            } else if (item.getName().isEmpty() || item.getName().equals("null")) {
+                Logger.info("DEBUG: Slot " + slot + " has empty/null name (available)");
+                availableSlot = slot;
+                break;
+            } else {
+                Logger.info("DEBUG: Slot " + slot + " has item: " + item.getName() + " (not available)");
+            }
+        }
+        
+        if (availableSlot == -1) {
+            Logger.info("DEBUG: No available slot for final order: " + itemName);
+            return false;
+        } else {
+            Logger.info("DEBUG: Found available slot " + availableSlot + " for final order: " + itemName);
+        }
+        
+        Logger.info("DEBUG: Placing final offer for " + itemName + ": " + buyLimit + " @ " + targetPrice + "gp each");
+        
+        // Place the order using the slot
+        if (GrandExchange.buyItem(itemName, buyLimit, targetPrice)) {
+            Logger.info("DEBUG: Successfully placed final buy offer for " + itemName + " (pending completion)");
+            
+            // Add to pending offers
+            PendingOffer offer = new PendingOffer(itemName, buyLimit, targetPrice, availableSlot);
+            pendingOffers.put(itemName, offer);
+            
+            return true;
+        }
+        
+        Logger.info("DEBUG: Failed to place final buy offer for " + itemName);
+        return false;
     }
 
     @Override
@@ -1084,9 +1080,9 @@ public class GEDynamicAlcher extends AbstractScript {
         int xpGained = currentXP - startMagicXP;
         int levelsGained = currentLevel - startMagicLevel;
         
-        // Use the new inventory tracking system for accurate cast counting and profit calculation
+        // Use the new slot 12 tracking system for accurate cast counting and profit calculation
         int totalCasts = this.totalCasts; // Use the tracked total casts
-        int totalProfit = calculateTotalProfit(); // Use the new profit calculation method
+        int totalProfit = this.totalProfit; // Use the tracked total profit
         int profitPerHour = hours > 0 ? (int)(totalProfit / hours) : 0;
         int castsPerHour = hours > 0 ? (int)(totalCasts / hours) : 0;
         
@@ -1149,155 +1145,131 @@ public class GEDynamicAlcher extends AbstractScript {
         return String.format("%02d:%02d:%02d", h, m, sec);
     }
 
-    private void moveMouseSlightly() {
-        // Move mouse by a small random offset, or to a random UI area occasionally
-        if (random.nextDouble() < 0.9) {
-            Point pos = Mouse.getPosition();
-            if (pos != null) {
-                int dx = random.nextInt(7) - 3; // -3 to +3 px
-                int dy = random.nextInt(7) - 3;
-                Mouse.move(new Point(pos.x + dx, pos.y + dy));
-            }
-        } else {
-            // Occasionally move mouse to a random UI area (e.g., minimap, stats tab)
-            int x = 550 + random.nextInt(150); // Example minimap area
-            int y = 50 + random.nextInt(60);
-            Mouse.move(new Point(x, y));
-        }
-    }
+
 
     /**
-     * Alchs all items in inventory except coins/nature runes/noted, always starting with the lowest stack.
-     * Moves each item to slot 13 before alching for consistency.
-     * Tracks actual nature rune consumption instead of clicks for accurate cast counting.
-     * @return true if no more alchable items remain, false otherwise
+     * Alchs items in the inventory
      */
     private boolean alchInventory() {
-        List<Item> items = Inventory.all(item -> item != null && !item.getName().equalsIgnoreCase("Coins") && !item.getName().equalsIgnoreCase("Nature rune"))
-            .stream().collect(Collectors.toList());
+        Logger.info("=== Starting alch process ===");
         
-        Logger.info("=== Item Selection Debug ===");
+        // Get all alchable items (excluding coins and nature runes)
+        List<Item> items = Inventory.all(item ->
+            item != null &&
+            !item.getName().equalsIgnoreCase("Coins") &&
+            !item.getName().equalsIgnoreCase("Nature rune")
+        );
+
         Logger.info("Found " + items.size() + " alchable items in inventory:");
         for (Item item : items) {
             Logger.info("  - " + item.getName() + " (amount: " + item.getAmount() + ", slot: " + item.getSlot() + ")");
         }
-        
+
         if (items.isEmpty()) {
             Logger.info("No alchable items found.");
-            return true;
+            return false;
         }
+
+        // Find the item with the lowest stack size (to alch efficiently)
+        Item lowestStack = null;
+        int minAmount = Integer.MAX_VALUE;
         
-        // Find the item with the lowest stack, and if tied, pick the one with the lowest slot number
-        Item lowestStack = items.stream()
-            .min(Comparator.comparingInt(Item::getAmount)
-                .thenComparingInt(Item::getSlot))
-            .orElse(null);
-            
+        for (Item item : items) {
+            if (item.getAmount() < minAmount) {
+                minAmount = item.getAmount();
+                lowestStack = item;
+            }
+        }
+
         if (lowestStack == null) {
             Logger.info("No lowest stack item found.");
-            return true;
+            return false;
         }
-        
+
         Logger.info("Selected item: " + lowestStack.getName() + " (amount: " + lowestStack.getAmount() + ", slot: " + lowestStack.getSlot() + ")");
-        
-        // Move the lowest stack item to slot 13 if not already there
+
+        // Check if we have nature runes
+        if (Inventory.count("Nature rune") <= 0) {
+            Logger.info("Out of nature runes! Transitioning to nature rune restock state.");
+            currentState = ScriptState.NATURE_RUNE_RESTOCK;
+            return false;
+        }
+
+        // Move the selected item to slot 12 for easy alching
         if (lowestStack.getSlot() != 12) {
             Logger.info("Moving " + lowestStack.getName() + " from slot " + lowestStack.getSlot() + " to slot 12");
-            Inventory.swap(lowestStack.getSlot(), 12);
-            Sleep.sleep(600 + random.nextInt(400)); // Optimized: 0.6–1.0s
-            Logger.info("Swap completed, continuing to alch");
-            // Don't return false - continue to alch the item that's now in slot 12
+            
+            // Use drag and drop to move item to slot 12
+            if (Inventory.drag(lowestStack, 12)) {
+                Logger.info("Successfully dragged item to slot 12");
+                Sleep.sleep(1000, 1500); // Increased wait time for item to settle
+            } else {
+                Logger.warn("Failed to drag item to slot 12");
+                return false;
+            }
         } else {
             Logger.info("Item " + lowestStack.getName() + " already in slot 12, proceeding to alch");
         }
-        
-        // Cast high alchemy on the item in slot 13
-        Item toAlch = Inventory.getItemInSlot(12);
-        Logger.info("Item in slot 12: " + (toAlch != null ? toAlch.getName() + " (amount: " + toAlch.getAmount() + ")" : "null"));
-        
-        if (toAlch == null) {
-            Logger.info("No item found in slot 12, returning false");
-            return false;
-        }
-        if (toAlch.getName().equalsIgnoreCase("Coins") || toAlch.getName().equalsIgnoreCase("Nature rune")) {
-            Logger.info("Item in slot 12 is coins or nature rune, skipping");
-            return false;
-        }
-        
-        // Check if we can cast high alchemy
-        if (!Magic.canCast(Normal.HIGH_LEVEL_ALCHEMY)) {
-            Logger.warn("Cannot cast High Alchemy (missing runes or requirements).");
-            
-            // Check if we're out of nature runes
-            int currentNatureRunes = Inventory.count("Nature rune");
-            if (currentNatureRunes <= 0) {
-                Logger.info("Out of nature runes! Transitioning to nature rune restock state.");
-                currentState = ScriptState.NATURE_RUNE_RESTOCK;
-                return true; // Stop alching and let the new state handle restocking
-            } else {
-                Logger.warn("Cannot cast High Alchemy despite having " + currentNatureRunes + " nature runes. Stopping alching.");
-                return true; // Stop alching
+
+        // Check if we have an item in slot 12 to alch (with retry)
+        Item toAlch = null;
+        for (int attempt = 0; attempt < 3; attempt++) {
+            toAlch = Inventory.getItemInSlot(12);
+            if (toAlch != null) {
+                break;
             }
+            Logger.info("Attempt " + (attempt + 1) + ": No item found in slot 12, waiting...");
+            Sleep.sleep(500, 1000);
         }
         
+        Logger.info("Item in slot 12: " + (toAlch != null ? toAlch.getName() + " (amount: " + toAlch.getAmount() + ")" : "null"));
+
+        if (toAlch == null) {
+            Logger.warn("No item found in slot 12 after retries, returning false");
+            return false;
+        }
+
+        // Skip if the item is coins or nature runes
+        if (toAlch.getName().equalsIgnoreCase("Coins") || toAlch.getName().equalsIgnoreCase("Nature rune")) {
+            Logger.warn("Item in slot 12 is coins or nature rune, skipping");
+            return false;
+        }
+
+        // Cast High Alchemy
         Logger.info("Attempting to cast High Alchemy on '" + toAlch.getName() + "'.");
         
-        // Cast the spell first
         if (Magic.castSpell(Normal.HIGH_LEVEL_ALCHEMY)) {
             Logger.info("High Alchemy spell cast, waiting for selection...");
+            Sleep.sleep(200, 400);
             
-            // Wait longer for spell to be selected
-            if (Sleep.sleepUntil(() -> Magic.isSpellSelected(), 3000)) {
-                Logger.info("Spell selected successfully. Clicking on item...");
+            // Click on the item in slot 12
+            if (toAlch.interact("Cast")) {
+                Logger.info("Successfully cast High Alchemy on " + toAlch.getName());
+                Sleep.sleep(200, 400);
                 
-                // Try different interaction methods
-                boolean clicked = false;
+                // Update slot 12 tracking to detect the cast
+                updateSlot12Tracking();
                 
-                // Method 1: Use "Cast" interaction
-                if (toAlch.interact("Cast")) {
-                    clicked = true;
-                    Logger.info("Used 'Cast' interaction.");
-                }
-                // Method 2: Use "Use" interaction if Cast fails
-                else if (toAlch.interact("Use")) {
-                    clicked = true;
-                    Logger.info("Used 'Use' interaction.");
-                }
-                // Method 3: Use left-click if both fail
-                else if (toAlch.interact()) {
-                    clicked = true;
-                    Logger.info("Used default interaction.");
-                }
-                
-                if (clicked) {
-                    // Wait longer for the spell to complete
-                    Sleep.sleep(600 + random.nextInt(400)); // 600-1000ms
-                    
-                    // Wait a bit more for the spell to actually consume the item
-                    Sleep.sleep(200 + random.nextInt(300)); // Additional 200-500ms
-                    
-                    // Update inventory tracking to detect consumed items
-                    updateInventoryTracking();
-                    
-                    // Also run robust detection as a backup
-                    detectCastsRobust();
-                } else {
-                    Logger.info("Failed to interact with item for alching.");
-                }
+                return true;
             } else {
-                Logger.info("Spell selection timed out.");
+                Logger.warn("Failed to click on item for alching");
+                return false;
             }
         } else {
-            Logger.info("Failed to cast High Alchemy spell.");
+            Logger.warn("Failed to cast High Alchemy spell");
+            return false;
         }
-        
-        return false;
     }
 
     @Override
     public void onExit() {
         Logger.info("Saving purchase history to file...");
         savePurchaseHistory();
+        
+        // Clean up old transactions from file on exit
+        Logger.info("Cleaning up old transactions from file on exit...");
+        cleanupOldTransactionsFromFile();
+        
         Logger.info("GEDynamicAlcher stopped!");
     }
     
@@ -1307,10 +1279,11 @@ public class GEDynamicAlcher extends AbstractScript {
     private void loadPurchaseHistory() {
         try {
             // Create directory if it doesn't exist
-            Path dirPath = Paths.get(PURCHASE_HISTORY_DIR);
+            String scriptsDir = getDreamBotScriptsDirectory();
+            Path dirPath = Paths.get(scriptsDir, PURCHASE_HISTORY_DIR);
             if (!Files.exists(dirPath)) {
                 Files.createDirectories(dirPath);
-                Logger.info("Created purchase history directory: " + PURCHASE_HISTORY_DIR);
+                Logger.info("Created purchase history directory: " + dirPath);
             }
             
             Path filePath = dirPath.resolve(PURCHASE_HISTORY_FILE);
@@ -1349,13 +1322,17 @@ public class GEDynamicAlcher extends AbstractScript {
     private void savePurchaseHistory() {
         try {
             // Create directory if it doesn't exist
-            Path dirPath = Paths.get(PURCHASE_HISTORY_DIR);
+            String scriptsDir = getDreamBotScriptsDirectory();
+            Path dirPath = Paths.get(scriptsDir, PURCHASE_HISTORY_DIR);
             if (!Files.exists(dirPath)) {
                 Files.createDirectories(dirPath);
             }
             
             Path filePath = dirPath.resolve(PURCHASE_HISTORY_FILE);
             StringBuilder sb = new StringBuilder();
+            
+            // Clean up old transactions before saving
+            cleanupOldTransactionsFromMemory();
             
             // Save all transactions in simple CSV format: itemName,timestamp,quantity,pricePerItem
             for (Map.Entry<String, PurchaseHistory> entry : itemPurchaseHistory.entrySet()) {
@@ -1376,6 +1353,130 @@ public class GEDynamicAlcher extends AbstractScript {
             Logger.info("Saving purchase history to: " + filePath.toAbsolutePath());
         } catch (Exception e) {
             Logger.warn("Error saving purchase history: " + e.getMessage());
+        }
+    }
+    
+    /**
+     * Cleans up old transactions from memory (older than 4 hours)
+     */
+    private void cleanupOldTransactionsFromMemory() {
+        long cutoffTime = System.currentTimeMillis() - FOUR_HOURS_MS;
+        long currentTime = System.currentTimeMillis();
+        int removedCount = 0;
+        
+        Logger.info("Memory cleanup: Current time: " + currentTime + ", Cutoff time: " + cutoffTime + " (4 hours ago)");
+        
+        for (Map.Entry<String, PurchaseHistory> entry : itemPurchaseHistory.entrySet()) {
+            String itemName = entry.getKey();
+            PurchaseHistory history = entry.getValue();
+            
+            // Remove old transactions
+            int beforeSize = history.transactions.size();
+            history.transactions.removeIf(t -> {
+                long ageInHours = (currentTime - t.timestamp) / (60 * 60 * 1000);
+                boolean isOld = t.timestamp < cutoffTime;
+                if (isOld) {
+                    Logger.info("Memory cleanup: REMOVING transaction for " + itemName + " (age: " + ageInHours + " hours)");
+                }
+                return isOld;
+            });
+            int afterSize = history.transactions.size();
+            removedCount += (beforeSize - afterSize);
+            
+            // If no transactions left for this item, remove the entire history entry
+            if (history.transactions.isEmpty()) {
+                itemPurchaseHistory.remove(itemName);
+                Logger.info("Removed empty purchase history for " + itemName);
+            }
+        }
+        
+        if (removedCount > 0) {
+            Logger.info("Cleaned up " + removedCount + " old transactions from memory (older than 4 hours)");
+        } else {
+            Logger.info("No old transactions found in memory to clean up");
+        }
+    }
+    
+    /**
+     * Cleans up old transactions directly from the text file
+     */
+    private void cleanupOldTransactionsFromFile() {
+        try {
+            String scriptsDir = getDreamBotScriptsDirectory();
+            Path dirPath = Paths.get(scriptsDir, PURCHASE_HISTORY_DIR);
+            Path filePath = dirPath.resolve(PURCHASE_HISTORY_FILE);
+            
+            Logger.info("File cleanup: Checking file at " + filePath.toAbsolutePath());
+            
+            if (!Files.exists(filePath)) {
+                Logger.info("No purchase history file found to clean");
+                return; // No file to clean
+            }
+            
+            // Get file size and last modified time for debugging
+            long fileSize = Files.size(filePath);
+            long lastModified = Files.getLastModifiedTime(filePath).toMillis();
+            Logger.info("File cleanup: File size: " + fileSize + " bytes, Last modified: " + lastModified);
+            
+            String content = new String(Files.readAllBytes(filePath));
+            String[] lines = content.split("\n");
+            long cutoffTime = System.currentTimeMillis() - FOUR_HOURS_MS;
+            long currentTime = System.currentTimeMillis();
+            
+            Logger.info("File cleanup: Current time: " + currentTime + ", Cutoff time: " + cutoffTime + " (4 hours ago)");
+            Logger.info("File cleanup: Processing " + lines.length + " lines from file");
+            
+            StringBuilder sb = new StringBuilder();
+            int keptCount = 0;
+            int removedCount = 0;
+            int invalidLines = 0;
+            
+            for (String line : lines) {
+                if (line.trim().isEmpty()) {
+                    invalidLines++;
+                    continue;
+                }
+                
+                String[] parts = line.split(",");
+                if (parts.length == 4) {
+                    try {
+                        long timestamp = Long.parseLong(parts[1]);
+                        long ageInHours = (currentTime - timestamp) / (60 * 60 * 1000);
+                        
+                        if (timestamp >= cutoffTime) {
+                            // Keep this line (within 4 hours)
+                            sb.append(line).append("\n");
+                            keptCount++;
+                            Logger.info("File cleanup: KEEPING line for " + parts[0] + " (age: " + ageInHours + " hours)");
+                        } else {
+                            // Remove this line (older than 4 hours)
+                            removedCount++;
+                            Logger.info("File cleanup: REMOVING line for " + parts[0] + " (age: " + ageInHours + " hours)");
+                        }
+                    } catch (NumberFormatException e) {
+                        Logger.warn("File cleanup: Invalid timestamp in line: " + line);
+                        invalidLines++;
+                    }
+                } else {
+                    Logger.warn("File cleanup: Invalid line format: " + line);
+                    invalidLines++;
+                }
+            }
+            
+            // Write back the cleaned content
+            Files.write(filePath, sb.toString().getBytes());
+            
+            Logger.info("File cleanup: Kept " + keptCount + " lines, removed " + removedCount + " lines, invalid: " + invalidLines);
+            
+            if (removedCount > 0) {
+                Logger.info("Cleaned up " + removedCount + " old transactions from file (kept " + keptCount + " recent ones)");
+            } else {
+                Logger.info("No old transactions found to clean up");
+            }
+            
+        } catch (Exception e) {
+            Logger.warn("Error cleaning up old transactions from file: " + e.getMessage());
+            e.printStackTrace();
         }
     }
     
@@ -1405,7 +1506,6 @@ public class GEDynamicAlcher extends AbstractScript {
     public int getAveragePrice(String itemName) {
         PurchaseHistory history = itemPurchaseHistory.get(itemName);
         int averagePrice = history != null ? history.getAveragePrice() : 0;
-        Logger.info("Purchase history for " + itemName + ": " + (history != null ? "found" : "not found") + ", average price: " + averagePrice + "gp");
         return averagePrice;
     }
     
@@ -1442,124 +1542,114 @@ public class GEDynamicAlcher extends AbstractScript {
      * Updates the list of items to try at the current profit target
      */
     private void updateItemsToTry() {
-        updateItemsToTry(false); // Default behavior - reset index
+        updateItemsToTry(false);
     }
-    
+
     /**
      * Updates the list of items to try at the current profit target
-     * @param preserveIndex If true, don't reset currentItemIndex (for buy limit updates)
+     * @param preserveIndex Whether to preserve the current item index
      */
     private void updateItemsToTry(boolean preserveIndex) {
-        itemsToTry.clear();
         if (!preserveIndex) {
             currentItemIndex = 0;
         }
-        // Don't reset itemsTriedThisRound here - only reset it when changing profit targets
         
-        // Create a list of items with profit data for sorting
-        List<ProfitItem> profitItems = new ArrayList<>();
+        itemsToTry.clear();
         
-        for (String itemName : getAllItemNames()) {
+        // Get all items sorted by profit (highest alch value first) and check their profitability at current target
+        Logger.info("=== DEBUG: Updating items to try at " + currentProfitTarget + "gp profit target ===");
+        Logger.info("Nature rune price: " + natureRuneHighPrice + "gp");
+        
+        for (String itemName : getItemsByProfit()) { // Use getItemsByProfit() instead of getAllItemNames()
             ItemData itemData = getItemData(itemName);
             if (itemData != null) {
                 int alchValue = itemData.highAlchValue;
-                int buyLimit = itemData.buyLimit;
-                int remaining = getRemainingBuyLimit(itemName, buyLimit);
+                int targetBuyPrice = alchValue - currentProfitTarget - natureRuneHighPrice;
+                boolean eligible = isItemEligibleForPurchase(itemName);
                 
-                // Check if we can buy this item and if it meets our profit target
-                if (remaining > 0) {
-                    // Calculate what price we'd need to pay to get our target profit
-                    int targetBuyPrice = alchValue - currentProfitTarget - natureRuneHighPrice;
-                    
-                    Logger.info("Profit check for " + itemName + ": alch=" + alchValue + ", target profit=" + currentProfitTarget + ", nature cost=" + natureRuneHighPrice + ", target buy price=" + targetBuyPrice + ", remaining=" + remaining);
-                    
-                    if (targetBuyPrice > 0) {
-                        profitItems.add(new ProfitItem(itemName, alchValue, targetBuyPrice, natureRuneHighPrice, currentProfitTarget, buyLimit, 0, remaining, true));
-                    } else {
-                        Logger.info("Skipping " + itemName + " - cannot achieve " + currentProfitTarget + "gp profit (target price would be " + targetBuyPrice + "gp)");
-                    }
+                Logger.info("Checking " + itemName + ": alch=" + alchValue + ", targetBuy=" + targetBuyPrice + ", eligible=" + eligible);
+                
+                if (targetBuyPrice > 0 && eligible) {
+                    itemsToTry.add(itemName);
+                    Logger.info("  -> ADDED to items to try");
                 } else {
-                    Logger.info("Skipping " + itemName + " - no remaining buy limit (buy limit=" + buyLimit + ", remaining=" + remaining + ")");
+                    if (targetBuyPrice <= 0) {
+                        Logger.info("  -> REJECTED: target buy price too low");
+                    } else {
+                        Logger.info("  -> REJECTED: not eligible for purchase");
+                    }
                 }
             }
         }
         
-        // Sort by profit potential (highest alch value first, then by remaining quantity)
-        profitItems.sort((a, b) -> {
-            // First sort by alch value (highest first)
-            int alchCompare = Integer.compare(b.alchValue, a.alchValue);
-            if (alchCompare != 0) return alchCompare;
-            // Then by remaining quantity (highest first)
-            return Integer.compare(b.remaining, a.remaining);
-        });
-        
-        // Add sorted items to the list
-        for (ProfitItem item : profitItems) {
-            itemsToTry.add(item.name);
-            Logger.info("Added " + item.name + " to try list (alch: " + item.alchValue + "gp, target price: " + item.lowPrice + "gp for " + currentProfitTarget + "gp profit, remaining: " + item.remaining + ")");
-        }
-        
-        Logger.info("Updated items to try: " + itemsToTry.size() + " items at " + currentProfitTarget + "gp profit target (sorted by profit potential)");
+        Logger.info("Updated items to try: " + itemsToTry.size() + " items at " + currentProfitTarget + "gp profit target");
+        Logger.info("=== END DEBUG ===");
     }
     
     /**
-     * Gets the next item to try buying
+     * Gets the next item to try from the itemsToTry list
      */
     private String getNextItemToTry() {
-        if (currentItemIndex >= itemsToTry.size()) {
+        // Safety check to prevent array index out of bounds
+        if (itemsToTry.isEmpty() || currentItemIndex >= itemsToTry.size()) {
             // We've tried all items at this profit target
+            Logger.info("No more items to try at current profit target: " + currentProfitTarget + "gp");
             return null;
         }
-        
+
         String itemName = itemsToTry.get(currentItemIndex);
         currentItemIndex++;
         return itemName;
     }
     
     /**
-     * Reduces profit target and resets item list
+     * Reduces the profit target and updates the items to try
      */
     private void reduceProfitTarget() {
-        currentProfitTarget -= profitDecrement;
-        if (currentProfitTarget < minProfitTarget) {
-            currentProfitTarget = minProfitTarget;
+        if (currentProfitTarget > minProfitTarget) {
+            currentProfitTarget -= profitDecrement;
+            Logger.info("Reduced profit target to: " + currentProfitTarget + "gp");
+            itemsTriedThisRound = 0; // Reset items tried counter when profit target changes
+            updateItemsToTry();
         }
-        
-        Logger.info("Reduced profit target to: " + currentProfitTarget + "gp");
-        itemsTriedThisRound = 0; // Reset items tried counter for new profit target
-        currentItemIndex = 0; // Reset item index for new profit target
-        updateItemsToTry(false); // Reset index for new profit target
     }
     
     /**
-     * Checks if we should stop the script (all items exhausted or minimum profit reached)
+     * Determines if the script should stop
      */
     private boolean shouldStopScript() {
-        // Check if we've reached minimum profit target and no items available
+        // Check if we've reached minimum profit target with no items available
         if (currentProfitTarget <= minProfitTarget && itemsToTry.isEmpty()) {
             Logger.info("Reached minimum profit target (" + minProfitTarget + "gp) with no items available. Stopping script.");
             return true;
         }
-        
+
+        // Check if we've exhausted all items at current profit target
+        if (currentItemIndex >= itemsToTry.size() && itemsToTry.size() > 0) {
+            Logger.info("Exhausted all items at current profit target: " + currentProfitTarget + "gp. Switching to BUY_LIMIT_EXHAUSTED state.");
+            currentState = ScriptState.BUY_LIMIT_EXHAUSTED;
+            return false; // Don't stop yet, let the new state handle it
+        }
+
         // Check if all items in database have reached their 4-hour buy limits
         boolean allItemsExhausted = true;
         for (String itemName : getAllItemNames()) {
             ItemData itemData = getItemData(itemName);
             if (itemData != null) {
-                int buyLimit = itemData.buyLimit;
-                int purchased = getTotalPurchased(itemName);
-                if (purchased < buyLimit) {
+                int remaining = getRemainingBuyLimit(itemName, itemData.buyLimit);
+                if (remaining > 0) {
                     allItemsExhausted = false;
                     break;
                 }
             }
         }
-        
+
         if (allItemsExhausted) {
-            Logger.info("All items have reached their 4-hour buy limits. Stopping script.");
-            return true;
+            Logger.info("All items have reached their 4-hour buy limits. Switching to BUY_LIMIT_EXHAUSTED state.");
+            currentState = ScriptState.BUY_LIMIT_EXHAUSTED;
+            return false; // Don't stop yet, let the new state handle it
         }
-        
+
         return false;
     }
     
@@ -1568,13 +1658,11 @@ public class GEDynamicAlcher extends AbstractScript {
      */
     private int stopScript() {
         Logger.info("Stopping script and logging out...");
+        
         // Save purchase history before stopping
         savePurchaseHistory();
-        // Logout
-        if (Players.getLocal() != null) {
-            // You can add logout logic here if needed
-            Logger.info("Script stopped successfully.");
-        }
+        
+        Logger.info("Script stopped successfully.");
         return -1; // Stop the script
     }
     
@@ -1586,48 +1674,44 @@ public class GEDynamicAlcher extends AbstractScript {
      * Updates which items are eligible for purchase based on buy limits
      */
     private void updatePurchaseEligibility() {
-        itemEligibleForPurchase.clear();
+        int eligibleCount = 0;
+        
+        Logger.info("=== DEBUG: Updating purchase eligibility ===");
         
         for (String itemName : getAllItemNames()) {
             ItemData itemData = getItemData(itemName);
             if (itemData != null) {
-                boolean canBuy = canBuyMore(itemName, itemData.buyLimit);
-                itemEligibleForPurchase.put(itemName, canBuy);
+                int remaining = getRemainingBuyLimit(itemName, itemData.buyLimit);
+                boolean eligible = remaining > 0;
+                itemEligibleForPurchase.put(itemName, eligible);
                 
-                if (!canBuy) {
-                    Logger.info("Item " + itemName + " not eligible for purchase (buy limit reached)");
+                Logger.info("Item " + itemName + ": buyLimit=" + itemData.buyLimit + ", remaining=" + remaining + ", eligible=" + eligible);
+                
+                if (eligible) {
+                    eligibleCount++;
+                } else {
+                    Logger.info("  -> NOT ELIGIBLE: buy limit reached");
                 }
             }
         }
         
-        int eligibleCount = (int) itemEligibleForPurchase.values().stream().filter(b -> b).count();
         Logger.info("Updated purchase eligibility: " + eligibleCount + " items eligible for purchase");
+        Logger.info("=== END DEBUG ===");
     }
     
     /**
      * Checks if we need to buy items from G.E. (when out of items or timer expired)
      */
     private boolean shouldCheckGEForItems() {
-        // Check if we're out of alchable items
-        java.util.List<Item> alchableItems = Inventory.all(item -> 
-            item != null && 
-            !item.getName().equalsIgnoreCase("Coins") && 
-            !item.getName().equalsIgnoreCase("Nature rune")
-        );
-        
-        // Check if timer has expired
+        // Check if enough time has passed since last G.E. check
         long timeSinceLastCheck = System.currentTimeMillis() - lastGECheckTime;
-        boolean timerExpired = timeSinceLastCheck > GECheck_INTERVAL;
-        
-        if (alchableItems.isEmpty()) {
-            Logger.info("No alchable items in inventory - checking G.E.");
-            return true;
-        } else if (timerExpired) {
-            Logger.info("G.E. check timer expired (" + (timeSinceLastCheck/1000) + "s) - checking G.E.");
-            return true;
+        if (timeSinceLastCheck < GECheck_INTERVAL) {
+            return false;
         }
-        
-        return false;
+
+        Logger.info("G.E. check timer expired (" + (timeSinceLastCheck/1000) + "s) - checking G.E.");
+        lastGECheckTime = System.currentTimeMillis();
+        return true;
     }
     
     /**
@@ -1647,29 +1731,37 @@ public class GEDynamicAlcher extends AbstractScript {
     }
     
     /**
-     * Cleans up old pending offers that are older than 1 hour
+     * Checks if we should cleanup old transactions from file (every 15 minutes)
+     */
+    private boolean shouldCleanupFile() {
+        long now = System.currentTimeMillis();
+        return (now - lastFileCleanup) > FILE_CLEANUP_INTERVAL;
+    }
+    
+    /**
+     * Cleans up old pending offers that are no longer valid
      */
     private void cleanupOldPendingOffers() {
-        long cutoffTime = System.currentTimeMillis() - (60 * 60 * 1000); // 1 hour
+        long currentTime = System.currentTimeMillis();
+        List<String> toRemove = new ArrayList<>();
         int removedCount = 0;
-        
-        Iterator<Map.Entry<String, PendingOffer>> iterator = pendingOffers.entrySet().iterator();
-        while (iterator.hasNext()) {
-            Map.Entry<String, PendingOffer> entry = iterator.next();
+
+        for (Map.Entry<String, PendingOffer> entry : pendingOffers.entrySet()) {
             PendingOffer offer = entry.getValue();
-            
-            if (offer.timestamp < cutoffTime) {
-                Logger.warn("Removing old pending offer: " + offer.itemName + " (age: " + ((System.currentTimeMillis() - offer.timestamp) / 60000) + " minutes)");
-                iterator.remove();
-                removedCount++;
+            if (offer != null) {
+                long age = currentTime - offer.timestamp;
+                if (age > 300000) { // 5 minutes
+                    toRemove.add(entry.getKey());
+                    removedCount++;
+                }
             }
         }
-        
-        if (removedCount > 0) {
-            Logger.info("Cleaned up " + removedCount + " old pending offers");
+
+        for (String key : toRemove) {
+            pendingOffers.remove(key);
         }
-        
-        lastPendingOfferCleanup = System.currentTimeMillis();
+
+        Logger.info("Cleaned up " + removedCount + " old pending offers");
     }
     
     /**
@@ -1679,15 +1771,7 @@ public class GEDynamicAlcher extends AbstractScript {
         return itemEligibleForPurchase.getOrDefault(itemName, false);
     }
     
-    /**
-     * Gets all items that are eligible for purchase
-     */
-    public String[] getEligibleItemsForPurchase() {
-        return itemEligibleForPurchase.entrySet().stream()
-            .filter(Map.Entry::getValue)
-            .map(Map.Entry::getKey)
-            .toArray(String[]::new);
-    }
+
     
 
     
@@ -1788,12 +1872,7 @@ public class GEDynamicAlcher extends AbstractScript {
         return data != null ? data.buyLimit : 0;
     }
     
-    /**
-     * Checks if an item is in our database
-     */
-    public static boolean isTrackedItem(String itemName) {
-        return ITEM_DATABASE.containsKey(itemName);
-    }
+
     
     /**
      * Gets all item names in our database
@@ -1812,25 +1891,7 @@ public class GEDynamicAlcher extends AbstractScript {
             .toArray(String[]::new);
     }
     
-    /**
-     * Gets items with high buy limits (125+)
-     */
-    public static String[] getHighVolumeItems() {
-        return ITEM_DATABASE.entrySet().stream()
-            .filter(e -> e.getValue().buyLimit >= 125)
-            .map(e -> e.getKey())
-            .toArray(String[]::new);
-    }
-    
-    /**
-     * Gets items with lower buy limits (40-70)
-     */
-    public static String[] getLowVolumeItems() {
-        return ITEM_DATABASE.entrySet().stream()
-            .filter(e -> e.getValue().buyLimit <= 70)
-            .map(e -> e.getKey())
-            .toArray(String[]::new);
-    }
+
 
     // Removed: OSRS Wiki API methods - using manual prices only
     
@@ -1862,236 +1923,155 @@ public class GEDynamicAlcher extends AbstractScript {
     private void updateItemsToTryIfNeeded() {
         // Check if any items in the current list have reached their buy limits
         boolean needsUpdate = false;
+        List<String> itemsToRemove = new ArrayList<>();
+        
         for (String itemName : new ArrayList<>(itemsToTry)) {
             ItemData itemData = getItemData(itemName);
             if (itemData != null) {
                 int remaining = getRemainingBuyLimit(itemName, itemData.buyLimit);
                 if (remaining <= 0) {
                     needsUpdate = true;
-                    Logger.info("Item " + itemName + " reached buy limit, will update items to try list");
-                    break;
+                    itemsToRemove.add(itemName);
+                    Logger.info("Item " + itemName + " reached buy limit, will be removed from items to try list");
                 }
             }
         }
         
         if (needsUpdate) {
             Logger.info("Updating items to try list due to buy limit changes");
-            updateItemsToTry(true); // Preserve index when updating due to buy limit changes
+            
+            // Remove items that have reached their buy limits
+            for (String itemName : itemsToRemove) {
+                itemsToTry.remove(itemName);
+            }
+            
+            // Adjust the itemsTriedThisRound counter to account for removed items
+            // If we've tried more items than are now available, reduce the counter
+            int currentItemsAvailable = itemsToTry.size();
+            if (itemsTriedThisRound > currentItemsAvailable) {
+                int adjustment = itemsTriedThisRound - currentItemsAvailable;
+                itemsTriedThisRound = currentItemsAvailable;
+                Logger.info("Adjusted itemsTriedThisRound by -" + adjustment + " due to buy limit removals");
+            }
+            
+            Logger.info("Removed " + itemsToRemove.size() + " items due to buy limits. Items remaining: " + itemsToTry.size());
         }
     }
     
     /**
-     * Initializes the inventory tracking system
+     * Initializes slot 12 tracking system
      */
-    private void initializeInventoryTracking() {
-        inventoryTracking.clear();
+    private void initializeSlot12Tracking() {
         totalCasts = 0;
-        lastInventoryUpdate = System.currentTimeMillis();
+        totalProfit = 0;
+        currentSlot12Item = null;
+        currentSlot12Quantity = 0;
+        lastSlot12Check = System.currentTimeMillis();
+        Logger.info("Initialized slot 12 tracking system");
+    }
+    
+    /**
+     * Updates slot 12 tracking and detects casts
+     */
+    private void updateSlot12Tracking() {
+        Item slot12Item = Inventory.getItemInSlot(12);
         
-        // Record all alchable items in inventory
-        List<Item> items = Inventory.all(item -> 
-            item != null && 
-            !item.getName().equalsIgnoreCase("Coins") && 
-            !item.getName().equalsIgnoreCase("Nature rune")
-        );
+        if (slot12Item == null) {
+            // No item in slot 12
+            if (currentSlot12Item != null) {
+                Logger.info("Slot 12 is now empty (was: " + currentSlot12Item + " x" + currentSlot12Quantity + ")");
+            }
+            currentSlot12Item = null;
+            currentSlot12Quantity = 0;
+            return;
+        }
         
-        for (Item item : items) {
-            String itemName = item.getName();
-            int quantity = item.getAmount();
-            int purchasePrice = getItemPurchasePrice(itemName);
+        String itemName = slot12Item.getName();
+        int quantity = slot12Item.getAmount();
+        
+        // Skip coins and nature runes
+        if (itemName.equalsIgnoreCase("Coins") || itemName.equalsIgnoreCase("Nature rune")) {
+            currentSlot12Item = null;
+            currentSlot12Quantity = 0;
+            return;
+        }
+        
+        // Check if this is a new item in slot 12
+        if (!itemName.equals(currentSlot12Item)) {
+            Logger.info("New item in slot 12: " + itemName + " x" + quantity + " (was: " + currentSlot12Item + ")");
+            currentSlot12Item = itemName;
+            currentSlot12Quantity = quantity;
+            return;
+        }
+        
+        // Check if quantity decreased (indicating a cast)
+        if (quantity < currentSlot12Quantity) {
+            int castsPerformed = currentSlot12Quantity - quantity;
+            totalCasts += castsPerformed;
+            
+            // Calculate profit for this cast
             int alchValue = getHighAlchValue(itemName);
+            int purchasePrice = getItemPurchasePrice(itemName);
+            int natureCost = natureRuneHighPrice;
+            int profitPerCast = alchValue - purchasePrice - natureCost;
+            int totalProfitFromCasts = profitPerCast * castsPerformed;
+            totalProfit += totalProfitFromCasts;
             
-            inventoryTracking.add(new InventoryItem(itemName, quantity, purchasePrice, alchValue));
-            Logger.info("Tracked inventory item: " + itemName + " x" + quantity + " (baseline: " + quantity + ", price: " + purchasePrice + "gp, alch: " + alchValue + "gp)");
+            Logger.info("*** DETECTED " + castsPerformed + " cast(s) of " + itemName + " (total casts: " + totalCasts + ", profit: +" + totalProfitFromCasts + "gp) ***");
+            
+            // Update quantity
+            currentSlot12Quantity = quantity;
+        } else if (quantity > currentSlot12Quantity) {
+            // Quantity increased (new items added)
+            Logger.info("Quantity increased in slot 12: " + itemName + " x" + quantity + " (was: " + currentSlot12Quantity + ")");
+            currentSlot12Quantity = quantity;
         }
         
-        Logger.info("Initialized inventory tracking with " + inventoryTracking.size() + " items");
+        lastSlot12Check = System.currentTimeMillis();
     }
     
     /**
-     * Updates inventory tracking when new items are received
-     */
-    private void updateInventoryTracking() {
-        List<Item> currentItems = Inventory.all(item -> 
-            item != null && 
-            !item.getName().equalsIgnoreCase("Coins") && 
-            !item.getName().equalsIgnoreCase("Nature rune")
-        );
-        
-        // Create a map of current item quantities
-        Map<String, Integer> currentQuantities = new HashMap<>();
-        for (Item item : currentItems) {
-            currentQuantities.put(item.getName(), item.getAmount());
-        }
-        
-        Logger.info("=== Inventory Tracking Update ===");
-        Logger.info("Current inventory items: " + currentQuantities);
-        Logger.info("Tracked items before update: " + inventoryTracking.stream().map(t -> t.name + ":" + t.currentQuantity).collect(Collectors.joining(", ")));
-        
-        // Update tracked items and detect changes
-        for (InventoryItem trackedItem : inventoryTracking) {
-            int newQuantity = currentQuantities.getOrDefault(trackedItem.name, 0);
-            int consumed = trackedItem.updateQuantity(newQuantity);
-            
-            Logger.info("Checking " + trackedItem.name + ": baseline=" + trackedItem.baselineQuantity + ", current=" + newQuantity + ", consumed=" + consumed);
-            
-            if (consumed > 0) {
-                totalCasts += consumed;
-                itemAlchCount.put(trackedItem.name, itemAlchCount.getOrDefault(trackedItem.name, 0) + consumed);
-                Logger.info("*** DETECTED " + consumed + " casts of " + trackedItem.name + " (total casts: " + totalCasts + ") ***");
-            }
-        }
-        
-        // Add any new items that weren't tracked before
-        for (Item item : currentItems) {
-            String itemName = item.getName();
-            boolean alreadyTracked = inventoryTracking.stream().anyMatch(tracked -> tracked.name.equals(itemName));
-            
-            if (!alreadyTracked) {
-                int purchasePrice = getItemPurchasePrice(itemName);
-                int alchValue = getHighAlchValue(itemName);
-                inventoryTracking.add(new InventoryItem(itemName, item.getAmount(), purchasePrice, alchValue));
-                Logger.info("Added new tracked item: " + itemName + " x" + item.getAmount() + " (baseline: " + item.getAmount() + ")");
-            }
-        }
-        
-        // Remove items that are no longer in inventory
-        inventoryTracking.removeIf(tracked -> currentQuantities.getOrDefault(tracked.name, 0) <= 0);
-        
-        Logger.info("Tracked items after update: " + inventoryTracking.stream().map(t -> t.name + ":" + t.currentQuantity).collect(Collectors.joining(", ")));
-        Logger.info("=== End Inventory Tracking Update ===");
-        
-        lastInventoryUpdate = System.currentTimeMillis();
-    }
-    
-    /**
-     * More robust cast detection that checks all alchable items in inventory
-     */
-    private void detectCastsRobust() {
-        List<Item> currentItems = Inventory.all(item -> 
-            item != null && 
-            !item.getName().equalsIgnoreCase("Coins") && 
-            !item.getName().equalsIgnoreCase("Nature rune")
-        );
-        
-        // Create a map of current item quantities
-        Map<String, Integer> currentQuantities = new HashMap<>();
-        for (Item item : currentItems) {
-            currentQuantities.put(item.getName(), item.getAmount());
-        }
-        
-        Logger.info("=== Robust Cast Detection ===");
-        Logger.info("Current inventory: " + currentQuantities);
-        
-        // Check all tracked items for consumption
-        for (InventoryItem trackedItem : inventoryTracking) {
-            int newQuantity = currentQuantities.getOrDefault(trackedItem.name, 0);
-            int consumed = trackedItem.updateQuantity(newQuantity);
-            
-            if (consumed > 0) {
-                totalCasts += consumed;
-                itemAlchCount.put(trackedItem.name, itemAlchCount.getOrDefault(trackedItem.name, 0) + consumed);
-                Logger.info("*** ROBUST DETECTION: " + consumed + " casts of " + trackedItem.name + " (total casts: " + totalCasts + ") ***");
-            }
-        }
-        
-        // Also check for any items that might not be tracked but were consumed
-        // This handles edge cases where items were added to inventory but not properly tracked
-        for (String itemName : currentQuantities.keySet()) {
-            boolean isTracked = inventoryTracking.stream().anyMatch(tracked -> tracked.name.equals(itemName));
-            if (!isTracked) {
-                // This item is in inventory but not tracked - add it
-                int quantity = currentQuantities.get(itemName);
-                int purchasePrice = getItemPurchasePrice(itemName);
-                int alchValue = getHighAlchValue(itemName);
-                inventoryTracking.add(new InventoryItem(itemName, quantity, purchasePrice, alchValue));
-                Logger.info("Added untracked item to tracking: " + itemName + " x" + quantity);
-            }
-        }
-        
-        Logger.info("=== End Robust Cast Detection ===");
-    }
-    
-    /**
-     * Updates the baseline quantity for an item when it's purchased from G.E.
-     * This ensures we track from the correct starting point after a purchase.
-     */
-    private void updateBaselineAfterPurchase(String itemName, int purchasedQuantity) {
-        for (InventoryItem trackedItem : inventoryTracking) {
-            if (trackedItem.name.equals(itemName)) {
-                // Update baseline to include the newly purchased items
-                trackedItem.baselineQuantity += purchasedQuantity;
-                trackedItem.currentQuantity += purchasedQuantity;
-                Logger.info("Updated baseline for " + itemName + ": +" + purchasedQuantity + " (new baseline: " + trackedItem.baselineQuantity + ")");
-                return;
-            }
-        }
-        
-        // If item not tracked yet, add it with the purchased quantity as baseline
-        int purchasePrice = getItemPurchasePrice(itemName);
-        int alchValue = getHighAlchValue(itemName);
-        inventoryTracking.add(new InventoryItem(itemName, purchasedQuantity, purchasePrice, alchValue));
-        Logger.info("Added new item to tracking after purchase: " + itemName + " x" + purchasedQuantity + " (baseline: " + purchasedQuantity + ")");
-    }
-    
-    /**
-     * Gets the purchase price for an item (from UI input or purchase history)
+     * Gets the purchase price for an item (from UI input, purchase history, or G.E. history)
      */
     private int getItemPurchasePrice(String itemName) {
         if (justAlchMode) {
-            int price = itemPurchasePrices.getOrDefault(itemName, 0);
-            Logger.info("Just Alch Mode - " + itemName + " price: " + price + "gp");
-            return price;
+            return itemPurchasePrices.getOrDefault(itemName, 0);
         } else {
-            int price = getAveragePrice(itemName);
-            Logger.info("G.E. Dynamic Mode - " + itemName + " average price: " + price + "gp");
-            return price;
+            // First try purchase history (for items bought during this session)
+            int avgPrice = getAveragePrice(itemName);
+            if (avgPrice > 0) {
+                return avgPrice;
+            }
+            
+            // If no purchase history, try G.E. history for items already in inventory
+            int geHistoryPrice = getPriceFromGEHistory(itemName);
+            if (geHistoryPrice > 0) {
+                Logger.info("Found price for " + itemName + " in G.E. history: " + geHistoryPrice + " gp");
+                return geHistoryPrice;
+            }
+            
+            // Fallback to 0 if no price found
+            Logger.info("No price found for " + itemName + " in purchase history or G.E. history");
+            return 0;
         }
     }
     
     /**
-     * Calculates total profit based on consumed items (more accurate)
+     * Gets the price of an item from G.E. history (for items already in inventory)
      */
-    private int calculateTotalProfit() {
-        int totalProfit = 0;
-        
-        Logger.info("=== PROFIT CALCULATION DEBUG ===");
-        Logger.info("Total consumed items: " + itemAlchCount.size());
-        
-        // Calculate profit based on consumed items (not current inventory)
-        // This is more accurate since we track when items are consumed
-        for (Map.Entry<String, Integer> entry : itemAlchCount.entrySet()) {
-            String itemName = entry.getKey();
-            int consumedCount = entry.getValue();
-            Boolean skip = itemSkip.getOrDefault(itemName, false);
-            
-            // Skip if item is marked as skipped
-            if (skip) {
-                Logger.info("Skipping " + itemName + " (marked as skip)");
-                continue;
+    private int getPriceFromGEHistory(String itemName) {
+        try {
+            // Get the current market price as a fallback
+            int marketPrice = LivePrices.get(itemName);
+            if (marketPrice > 0) {
+                Logger.info("Using market price for " + itemName + ": " + marketPrice + " gp");
+                return marketPrice;
             }
-            
-            // Get the purchase price
-            int purchasePrice = getItemPurchasePrice(itemName);
-            int alchValue = getHighAlchValue(itemName);
-            int natureCost = natureRuneHighPrice;
-            
-            Logger.info("Item: " + itemName + 
-                       ", Consumed: " + consumedCount + 
-                       ", Purchase Price: " + purchasePrice + 
-                       ", Alch Value: " + alchValue + 
-                       ", Nature Cost: " + natureCost);
-            
-            int itemProfit = (alchValue - purchasePrice - natureCost) * consumedCount;
-            totalProfit += itemProfit;
-            
-            Logger.info("Item profit: " + itemProfit + "gp, Running total: " + totalProfit + "gp");
+        } catch (Exception e) {
+            Logger.warn("Error getting market price for " + itemName + ": " + e.getMessage());
         }
         
-        Logger.info("Final total profit: " + totalProfit + "gp");
-        Logger.info("=== END PROFIT CALCULATION DEBUG ===");
-        
-        return totalProfit;
+        return 0;
     }
     
     /**
@@ -2280,5 +2260,293 @@ public class GEDynamicAlcher extends AbstractScript {
             Logger.warn("Failed to place nature rune order");
             return false;
         }
+    }
+    
+    /**
+     * Handles the Just Alch state - only alch remaining items and logout when done
+     */
+    private int handleJustAlchState() {
+        Logger.info("=== JUST ALCH MODE - FINISHING REMAINING ITEMS ===");
+        
+        // Check if we have any alchable items
+        List<Item> alchableItems = getAlchableItems();
+        
+        if (alchableItems.isEmpty()) {
+            Logger.info("No more items to alch. Logging out and stopping script.");
+            savePurchaseHistory();
+            
+            // Logout the player before stopping
+            Logger.info("Logging out player...");
+            try {
+                // Close any open interfaces first
+                if (GrandExchange.isOpen()) {
+                    GrandExchange.close();
+                    Sleep.sleep(500, 1000);
+                }
+                
+                // Use DreamBot's logout method
+                if (org.dreambot.api.methods.container.impl.bank.Bank.isOpen()) {
+                    org.dreambot.api.methods.container.impl.bank.Bank.close();
+                    Sleep.sleep(500, 1000);
+                }
+                
+                // Click logout button
+                if (org.dreambot.api.methods.interactive.GameObjects.closest("Logout") != null) {
+                    org.dreambot.api.methods.interactive.GameObjects.closest("Logout").interact("Logout");
+                    Logger.info("Clicked logout button");
+                    Sleep.sleep(2000, 3000);
+                } else {
+                    Logger.warn("Could not find logout button");
+                }
+            } catch (Exception e) {
+                Logger.warn("Error during logout: " + e.getMessage());
+            }
+            
+            return -1; // Stop the script
+        }
+        
+        // Alch items
+        if (alchInventory()) {
+            return 1200 + random.nextInt(400);
+        }
+        
+        return 1000;
+    }
+    
+    /**
+     * Handles the state when all items have hit their buy limits
+     * Cancels all orders, places 3 orders at 700gp profit, then transitions to JUST_ALCH
+     */
+    private int handleBuyLimitExhaustedState() {
+        Logger.info("=== BUY LIMIT EXHAUSTED - CANCELLING ORDERS AND PLACING FINAL ORDERS ===");
+        
+        // First, cancel all current orders
+        if (!GrandExchange.isOpen()) {
+            Logger.info("Opening Grand Exchange to cancel orders...");
+            GrandExchange.open();
+            Sleep.sleep(1000, 2000);
+            return 1000;
+        }
+        
+        // Cancel all purchase orders
+        if (cancelAllPurchaseOrders()) {
+            Logger.info("Successfully cancelled all purchase orders");
+        }
+        
+        // Wait for G.E. interface to update after collection
+        Logger.info("Waiting for G.E. interface to update after collection...");
+        Sleep.sleep(2000, 3000);
+        
+        // Place final orders at 700gp profit target
+        int finalProfitTarget = 700;
+        int ordersPlaced = 0;
+        
+        // Get top 3 most profitable items (ignore 4-hour text file history in final state)
+        List<String> availableItems = new ArrayList<>();
+        for (String itemName : getAllItemNames()) {
+            ItemData itemData = getItemData(itemName);
+            if (itemData != null) {
+                // In final state, ignore 4-hour purchase history - use full buy limit
+                availableItems.add(itemName);
+            }
+        }
+        
+        // Sort by alch value (highest first)
+        availableItems.sort((a, b) -> Integer.compare(getHighAlchValue(b), getHighAlchValue(a)));
+        
+        Logger.info("Placing final orders at " + finalProfitTarget + "gp profit target (ignoring 4-hour purchase history)...");
+        
+        for (String itemName : availableItems) {
+            if (ordersPlaced >= 3) break;
+            
+            ItemData itemData = getItemData(itemName);
+            if (itemData != null) {
+                int targetBuyPrice = itemData.highAlchValue - finalProfitTarget - natureRuneHighPrice;
+                
+                if (targetBuyPrice > 0) {
+                    Logger.info("Attempting to place final order for " + itemName + " (buy limit: " + itemData.buyLimit + ", target price: " + targetBuyPrice + "gp)");
+                    
+                    // Use a special method that ignores 4-hour history
+                    if (placeFinalBuyOffer(itemName, itemData.buyLimit, targetBuyPrice)) {
+                        ordersPlaced++;
+                        Sleep.sleep(1000, 2000);
+                    }
+                }
+            }
+        }
+        
+        Logger.info("Placed " + ordersPlaced + " final orders. Transitioning to JUST_ALCH state.");
+        
+        // Close Grand Exchange and transition to Just Alch state
+        GrandExchange.close();
+        currentState = ScriptState.JUST_ALCH;
+        justAlchMode = true; // Enable just alch mode
+        
+        return 1000;
+    }
+
+    /**
+     * Handles the setup state - shows dialog and initializes the script
+     */
+    private int handleSetupState() {
+        // Still in setup, wait for user input
+        return 500;
+    }
+
+    /**
+     * Syncs pending offers with actual G.E. state to prevent tracking mismatches
+     */
+    private void syncPendingOffersWithGE() {
+        if (!GrandExchange.isOpen()) {
+            return;
+        }
+        
+        GrandExchangeItem[] items = GrandExchange.getItems();
+        int maxSlots = Worlds.getCurrent().isMembers() ? 8 : 3;
+        
+        // Create a set of items that actually exist in G.E.
+        Set<String> actualGEItems = new HashSet<>();
+        for (int slot = 0; slot < maxSlots; slot++) {
+            GrandExchangeItem item = items[slot];
+            if (item != null && item.getName() != null && !item.getName().isEmpty() && !item.getName().equals("null")) {
+                actualGEItems.add(item.getName());
+            }
+        }
+        
+        // Remove any pending offers that no longer exist in G.E.
+        List<String> toRemove = new ArrayList<>();
+        for (Map.Entry<String, PendingOffer> entry : pendingOffers.entrySet()) {
+            String itemName = entry.getKey();
+            if (!actualGEItems.contains(itemName)) {
+                toRemove.add(itemName);
+                Logger.info("Removing stale pending offer for " + itemName + " (no longer in G.E.)");
+            }
+        }
+        
+        for (String itemName : toRemove) {
+            pendingOffers.remove(itemName);
+        }
+        
+        if (!toRemove.isEmpty()) {
+            Logger.info("Cleaned up " + toRemove.size() + " stale pending offers");
+        }
+    }
+    
+    /**
+     * Gets the actual number of active offers by checking G.E. state
+     */
+    private int getActualActiveOffers() {
+        if (!GrandExchange.isOpen()) {
+            return 0;
+        }
+        
+        GrandExchangeItem[] items = GrandExchange.getItems();
+        int maxSlots = Worlds.getCurrent().isMembers() ? 8 : 3;
+        int activeCount = 0;
+        
+        for (int slot = 0; slot < maxSlots; slot++) {
+            GrandExchangeItem item = items[slot];
+            if (item != null && item.getName() != null && !item.getName().isEmpty() && !item.getName().equals("null")) {
+                activeCount++;
+            }
+        }
+        
+        return activeCount;
+    }
+
+    /**
+     * Gets all alchable items in inventory (excluding coins and nature runes)
+     */
+    private List<Item> getAlchableItems() {
+        return Inventory.all(item ->
+            item != null &&
+            !item.getName().equalsIgnoreCase("Coins") &&
+            !item.getName().equalsIgnoreCase("Nature rune")
+        );
+    }
+
+    /**
+     * Places orders to reach 3 active offers
+     */
+    private boolean placeOrdersToReachThree() {
+        int ordersNeeded = 3 - getActualActiveOffers();
+        if (ordersNeeded <= 0) return false;
+        
+        Logger.info("Have " + getActualActiveOffers() + " active offers, need " + ordersNeeded + " more to reach 3");
+        
+        List<String> thisRoundOrdered = new ArrayList<>();
+        int ordersPlaced = 0;
+        
+        for (int i = 0; i < ordersNeeded; i++) {
+            String nextItem = getNextItemToTry();
+            if (nextItem == null) {
+                Logger.info("No more items to try at " + currentProfitTarget + "gp profit target");
+                
+                // Try to reduce profit target
+                if (currentProfitTarget > minProfitTarget) {
+                    reduceProfitTarget();
+                    updateItemsToTry();
+                    String newItem = getNextItemToTry();
+                    if (newItem != null) {
+                        Logger.info("Trying " + newItem + " with reduced profit target " + currentProfitTarget + "gp");
+                        nextItem = newItem;
+                    } else {
+                        Logger.warn("No items available even with reduced profit target");
+                        currentState = ScriptState.BUY_LIMIT_EXHAUSTED;
+                        return false;
+                    }
+                } else {
+                    Logger.warn("Reached minimum profit target with no items available");
+                    currentState = ScriptState.BUY_LIMIT_EXHAUSTED;
+                    return false;
+                }
+            }
+
+            Logger.info("Attempting to place order for " + nextItem + " (attempt " + (i + 1) + "/" + ordersNeeded + ", items tried: " + itemsTriedThisRound + ")");
+            
+            if (placeBuyOfferWithProfitTarget(nextItem)) {
+                thisRoundOrdered.add(nextItem);
+                ordersPlaced++;
+                itemsTriedThisRound++;
+                Sleep.sleep(500, 1000);
+            } else {
+                itemsTriedThisRound++;
+            }
+        }
+
+        if (!thisRoundOrdered.isEmpty()) {
+            Logger.info("Placed " + ordersPlaced + " orders (wanted " + ordersNeeded + "), waiting for items to buy...");
+            lastOrderTime = System.currentTimeMillis();
+            return true;
+        }
+        
+        return false;
+    }
+
+    /**
+     * Gets the actual price paid from the Grand Exchange for a completed order
+     */
+    private int getActualPriceFromGE(String itemName) {
+        if (!GrandExchange.isOpen()) {
+            return 0;
+        }
+        
+        GrandExchangeItem[] items = GrandExchange.getItems();
+        int maxSlots = Worlds.getCurrent().isMembers() ? 8 : 3;
+        
+        for (int slot = 0; slot < maxSlots; slot++) {
+            GrandExchangeItem item = items[slot];
+            if (item != null && item.getName() != null && item.getName().equals(itemName)) {
+                // Check if this is a completed buy offer (has a price and is finished)
+                int price = item.getPrice();
+                if (price > 0 && item.getStatus() != null) {
+                    Logger.info("Found actual price for " + itemName + " in slot " + slot + ": " + price + " gp (status: " + item.getStatus() + ")");
+                    return price;
+                }
+            }
+        }
+        
+        Logger.info("Could not find actual price for " + itemName + " in G.E.");
+        return 0;
     }
 }
