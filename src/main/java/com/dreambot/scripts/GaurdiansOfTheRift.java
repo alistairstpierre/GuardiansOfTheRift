@@ -1483,6 +1483,25 @@ public class GaurdiansOfTheRift extends AbstractScript implements ChatListener {
             }
         }
         
+        // PRIORITY: Check if we're stuck inside the giant portal mining area
+        if (isInGiantPortalArea(Players.getLocal().getTile())) {
+            // Check if game is still running
+            boolean gameRunning = (gameStartWidget != null && gameStartWidget.isVisible() && 
+                                 gameStartWidget.getTextColor() == 16439114);
+            
+            if (gameRunning) {
+                Tile currentTile = Players.getLocal().getTile();
+                Logger.info("🔍 CHECKING_INVENTORY: Detected in giant portal area at (" + currentTile.getX() + ", " + currentTile.getY() + ", " + currentTile.getZ() + ") and game is running, transitioning to giant mining...");
+                currentState = ScriptState.MINING_HUGE_GUARDIAN_REMAINS;
+                return 100;
+            } else {
+                Tile currentTile = Players.getLocal().getTile();
+                Logger.info("🔍 CHECKING_INVENTORY: Detected in giant portal area at (" + currentTile.getX() + ", " + currentTile.getY() + ", " + currentTile.getZ() + ") but game not running, exiting...");
+                currentState = ScriptState.EXITING_GIANT_REMAINS_PORTAL;
+                return 100;
+            }
+        }
+        
         // Check if game has started
         boolean gameStarted = isGameStarted();
         if (gameStarted) {
